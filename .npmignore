@@ -13,5 +13,6 @@ vitest.config.ts
 proto/
 docs/
 DESIGN.md
+AGENTS.md
 INLAY.md
 .inlay
