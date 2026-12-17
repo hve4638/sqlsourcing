@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>갈림길 스냅샷을 없애도 되는가</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/hve4638/classless.css@main/classless.css">
+</head>
+<body>
+<header>
+<h1>갈림길 스냅샷을 없애도 되는가</h1>
+<p>기록 라이브러리 설계에서 결정이 필요한 항목 1번을 설명합니다. 2026-12-01.</p>
+</header>
+
+<main>
+<section>
+<h2>요약</h2>
+<p>앞에서 "갈림길이 생길 때마다 스냅샷을 남긴다"고 정했습니다. 설계를 정리한 뒤에 확인하니, 이 스냅샷은 버전 이동에 쓰이지 않습니다. 그래서 이 규칙을 없애자고 제안합니다.</p>
+<table>
+<thead>
+<tr><th></th><th>지금 규칙</th><th>제안</th></tr>
+</thead>
+<tbody>
+<tr><td>스냅샷을 찍는 때</td><td>갈림길이 생길 때마다</td><td>오래된 기록을 지울 때만</td></tr>
+<tr><td>찍는 대상</td><td>갈림길 버전</td><td>지우면 끊기는 가지의 끝 버전</td></tr>
+<tr><td>첫 버전에 스냅샷이 있는가</td><td>있음</td><td>없음. 첫 버전에는 기록을 지우는 기능이 없습니다.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>용어</h2>
+<figure>
+<svg viewBox="0 0 540 170" role="img" aria-label="버전 4에서 두 가지로 갈라지는 버전 트리">
+<g stroke="currentColor" stroke-width="2">
+<line x1="54" y1="50" x2="91" y2="50"/><line x1="119" y1="50" x2="156" y2="50"/><line x1="184" y1="50" x2="221" y2="50"/><line x1="249" y1="50" x2="286" y2="50"/><line x1="314" y1="50" x2="351" y2="50"/><line x1="379" y1="50" x2="416" y2="50"/><line x1="444" y1="50" x2="481" y2="50"/>
+<line x1="310" y1="60" x2="355" y2="120"/><line x1="379" y1="130" x2="416" y2="130"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<circle cx="40" cy="50" r="14"/><circle cx="105" cy="50" r="14"/><circle cx="170" cy="50" r="14"/><circle cx="235" cy="50" r="14"/><circle cx="300" cy="50" r="14"/><circle cx="365" cy="50" r="14"/><circle cx="430" cy="50" r="14"/><circle cx="495" cy="50" r="14"/>
+<circle cx="365" cy="130" r="14"/><circle cx="430" cy="130" r="14"/>
+</g>
+<g font-size="12" text-anchor="middle" fill="currentColor">
+<text x="40" y="54">0</text><text x="105" y="54">1</text><text x="170" y="54">2</text><text x="235" y="54">3</text><text x="300" y="54">4</text><text x="365" y="54">5</text><text x="430" y="54">6</text><text x="495" y="54">7</text>
+<text x="365" y="134">8</text><text x="430" y="134">9</text>
+<text x="40" y="24">빈 상태</text><text x="300" y="24">갈림길</text><text x="495" y="24">원래 가지의 끝</text><text x="430" y="162">새 가지의 끝</text>
+</g>
+</svg>
+<figcaption>원은 버전입니다. 선은 그 선의 오른쪽 버전이 남긴 기록입니다. 예를 들어 4와 5 사이의 선은 버전 5의 기록입니다.</figcaption>
+</figure>
+<table>
+<thead>
+<tr><th>용어</th><th>뜻</th></tr>
+</thead>
+<tbody>
+<tr><td>버전</td><td>쓰기 한 번이 만든 시점입니다. 번호는 DB 전체에서 1씩 늘어납니다.</td></tr>
+<tr><td>기록</td><td>한 버전에서 바뀐 행의 목록입니다. 바뀐 열마다 이전 값과 새 값을 함께 저장합니다.</td></tr>
+<tr><td>가지</td><td>버전이 이어진 한 줄입니다. 버전 4로 되돌린 뒤에 새로 쓰면 새 가지(8, 9)가 생깁니다. 원래 가지(5, 6, 7)는 지워지지 않습니다.</td></tr>
+<tr><td>갈림길</td><td>자식 버전이 둘 이상인 버전입니다. 그림에서는 버전 4입니다.</td></tr>
+<tr><td>스냅샷</td><td>한 버전에서 추적하는 테이블의 모든 행을 복사한 것입니다.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>처음에 스냅샷이 필요하다고 본 이유</h2>
+<p>oxpad 는 현재 시트를 DB 에 저장하지 않습니다. 시트를 열 때마다 스냅샷에서 시작해서 이벤트를 다시 적용합니다. 그래서 oxpad 에는 스냅샷이 꼭 필요합니다. 이 라이브러리도 같을 것이라고 생각해서 갈림길 스냅샷을 정했습니다.</p>
+<table>
+<thead>
+<tr><th>항목</th><th>oxpad</th><th>이 라이브러리</th></tr>
+</thead>
+<tbody>
+<tr><td>현재 값이 있는 곳</td><td>없음. 매번 다시 만듭니다.</td><td>실제 테이블에 항상 있습니다.</td></tr>
+<tr><td>현재 값을 얻는 방법</td><td>스냅샷을 읽고, 그 뒤의 이벤트를 다시 적용합니다.</td><td>테이블을 그대로 읽습니다.</td></tr>
+<tr><td>기록에 이전 값이 있는가</td><td>있음</td><td>있음</td></tr>
+<tr><td>스냅샷이 없으면</td><td>이벤트를 처음부터 모두 다시 적용해야 합니다.</td><td>달라지는 것이 없습니다.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>스냅샷 없이 가지를 이동하는 방법</h2>
+<p>버전 7에서 버전 9로 이동하는 경우를 봅니다. 두 버전의 공통 조상은 버전 4입니다.</p>
+<figure>
+<svg viewBox="0 0 540 185" role="img" aria-label="버전 7에서 4까지 거꾸로 적용한 뒤 9까지 정방향으로 적용하는 경로">
+<defs>
+<marker id="arrow-move" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+</defs>
+<g stroke="currentColor" stroke-width="2">
+<line x1="54" y1="70" x2="91" y2="70"/><line x1="119" y1="70" x2="156" y2="70"/><line x1="184" y1="70" x2="221" y2="70"/><line x1="249" y1="70" x2="286" y2="70"/><line x1="314" y1="70" x2="351" y2="70"/><line x1="379" y1="70" x2="416" y2="70"/><line x1="444" y1="70" x2="481" y2="70"/>
+<line x1="310" y1="80" x2="355" y2="130"/><line x1="379" y1="140" x2="416" y2="140"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<circle cx="40" cy="70" r="14"/><circle cx="105" cy="70" r="14"/><circle cx="170" cy="70" r="14"/><circle cx="235" cy="70" r="14"/><circle cx="300" cy="70" r="14"/><circle cx="365" cy="70" r="14"/><circle cx="430" cy="70" r="14"/><circle cx="495" cy="70" r="14"/>
+<circle cx="365" cy="140" r="14"/><circle cx="430" cy="140" r="14"/>
+<path d="M 489 54 C 450 12, 345 12, 306 54" stroke-dasharray="5 4" marker-end="url(#arrow-move)"/>
+<path d="M 292 86 C 285 170, 350 178, 420 156" stroke-dasharray="5 4" marker-end="url(#arrow-move)"/>
+</g>
+<g font-size="12" text-anchor="middle" fill="currentColor">
+<text x="40" y="74">0</text><text x="105" y="74">1</text><text x="170" y="74">2</text><text x="235" y="74">3</text><text x="300" y="74">4</text><text x="365" y="74">5</text><text x="430" y="74">6</text><text x="495" y="74">7</text>
+<text x="365" y="144">8</text><text x="430" y="144">9</text>
+<text x="398" y="14">① 7, 6, 5 의 기록을 거꾸로 적용</text>
+<text x="190" y="160">② 8, 9 의 기록을</text><text x="190" y="176">정방향으로 적용</text>
+</g>
+</svg>
+<figcaption>점선 화살표가 이동 경로입니다. 이 경로는 기록만 사용합니다.</figcaption>
+</figure>
+<p>행 하나의 <code>title</code> 열을 예로 듭니다. 각 버전의 기록은 다음과 같습니다.</p>
+<table>
+<thead>
+<tr><th>버전</th><th>이전 값</th><th>새 값</th></tr>
+</thead>
+<tbody>
+<tr><td>5</td><td>계획</td><td>계획 A</td></tr>
+<tr><td>6</td><td>계획 A</td><td>계획 AB</td></tr>
+<tr><td>7</td><td>계획 AB</td><td>계획 ABC</td></tr>
+<tr><td>8</td><td>계획</td><td>계획 X</td></tr>
+<tr><td>9</td><td>계획 X</td><td>계획 XY</td></tr>
+</tbody>
+</table>
+<p>이동은 다음 순서로 진행합니다.</p>
+<table>
+<thead>
+<tr><th>단계</th><th>사용하는 기록</th><th>방향</th><th>테이블에 쓰는 값</th><th>도착한 버전</th></tr>
+</thead>
+<tbody>
+<tr><td>시작</td><td></td><td></td><td>계획 ABC</td><td>7</td></tr>
+<tr><td>1</td><td>버전 7</td><td>거꾸로</td><td>이전 값 "계획 AB"</td><td>6</td></tr>
+<tr><td>2</td><td>버전 6</td><td>거꾸로</td><td>이전 값 "계획 A"</td><td>5</td></tr>
+<tr><td>3</td><td>버전 5</td><td>거꾸로</td><td>이전 값 "계획"</td><td>4</td></tr>
+<tr><td>4</td><td>버전 8</td><td>정방향</td><td>새 값 "계획 X"</td><td>8</td></tr>
+<tr><td>5</td><td>버전 9</td><td>정방향</td><td>새 값 "계획 XY"</td><td>9</td></tr>
+</tbody>
+</table>
+<p>시제품은 이 방법으로 가지 사이를 이동했습니다. 이동한 뒤의 테이블은 미리 저장해 둔 내용과 같았습니다. bun 과 node 에서 결과가 같았습니다.</p>
+</section>
+
+<section>
+<h2>지금 규칙의 비용</h2>
+<p>갈림길은 사용자가 되돌린 뒤에 새로 쓸 때마다 자동으로 생깁니다. 지금 규칙은 그때마다 추적하는 테이블 전체를 복사합니다.</p>
+<ul>
+<li>복사하는 크기는 바뀐 행의 수와 관계가 없습니다. 항상 테이블 전체입니다.</li>
+<li>예를 들어 테이블이 100 MB 이고 갈림길이 20개 생기면 스냅샷이 2 GB 가 됩니다.</li>
+<li>쓰기 한 번이 테이블 전체 복사를 기다립니다. 사용자는 평범한 쓰기가 갑자기 느려지는 것을 봅니다.</li>
+<li>이 스냅샷은 이동에 쓰이지 않습니다.</li>
+</ul>
+</section>
+
+<section>
+<h2>스냅샷이 필요해지는 때</h2>
+<p>오래된 기록을 지우면 스냅샷이 필요합니다. 현재 위치가 버전 7이고, 버전 1부터 5까지의 기록을 지운 경우를 봅니다.</p>
+<figure>
+<svg viewBox="0 0 540 190" role="img" aria-label="버전 1부터 5까지의 기록을 지우면 버전 4, 8, 9가 현재 위치에서 끊긴다">
+<g stroke="currentColor" stroke-width="2">
+<g stroke-dasharray="3 5">
+<line x1="54" y1="60" x2="91" y2="60"/><line x1="119" y1="60" x2="156" y2="60"/><line x1="184" y1="60" x2="221" y2="60"/><line x1="249" y1="60" x2="286" y2="60"/><line x1="314" y1="60" x2="351" y2="60"/>
+</g>
+<line x1="379" y1="60" x2="416" y2="60"/><line x1="444" y1="60" x2="481" y2="60"/>
+<line x1="310" y1="70" x2="355" y2="130"/><line x1="379" y1="140" x2="416" y2="140"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<circle cx="40" cy="60" r="14"/><circle cx="105" cy="60" r="14"/><circle cx="170" cy="60" r="14"/><circle cx="235" cy="60" r="14"/><circle cx="300" cy="60" r="14"/><circle cx="365" cy="60" r="14"/><circle cx="430" cy="60" r="14"/><circle cx="495" cy="60" r="14"/>
+<circle cx="365" cy="140" r="14"/><circle cx="430" cy="140" r="14"/><circle cx="430" cy="140" r="19"/>
+</g>
+<g font-size="12" text-anchor="middle" fill="currentColor">
+<text x="40" y="64">0</text><text x="105" y="64">1</text><text x="170" y="64">2</text><text x="235" y="64">3</text><text x="300" y="64">4</text><text x="365" y="64">5</text><text x="430" y="64">6</text><text x="495" y="64">7</text>
+<text x="365" y="144">8</text><text x="430" y="144">9</text>
+<text x="200" y="26">지운 기록 (점선)</text><text x="495" y="26">현재 위치</text>
+<text x="430" y="180">스냅샷 (이중 원)</text>
+</g>
+</svg>
+<figcaption>점선은 지운 기록입니다. 버전 4와 5 사이의 선이 없어서 4, 8, 9 는 현재 위치에서 끊깁니다.</figcaption>
+</figure>
+<table>
+<thead>
+<tr><th>가려는 버전</th><th>스냅샷이 없을 때</th><th>버전 9의 스냅샷이 있을 때</th></tr>
+</thead>
+<tbody>
+<tr><td>5, 6</td><td>갈 수 있습니다. 7과 6의 기록을 거꾸로 적용합니다.</td><td>갈 수 있습니다.</td></tr>
+<tr><td>4</td><td>갈 수 없습니다. 버전 5의 기록이 필요합니다.</td><td>갈 수 있습니다. 9에서 9와 8의 기록을 거꾸로 적용합니다.</td></tr>
+<tr><td>8, 9</td><td>갈 수 없습니다. 먼저 4로 가야 합니다.</td><td>갈 수 있습니다. 테이블 내용을 스냅샷으로 바꿉니다.</td></tr>
+<tr><td>1, 2, 3</td><td>갈 수 없습니다.</td><td>갈 수 없습니다. 기록을 지운 목적이 이것입니다.</td></tr>
+</tbody>
+</table>
+<p>스냅샷은 추적하는 테이블의 행마다 JSON 한 줄을 저장합니다. 테이블은 <code>_h_snapshot_rows(snapshot, tbl, pk, data)</code> 입니다.</p>
+<p>가지 끝을 찍는 이유가 있습니다. 가지 끝의 스냅샷이 있으면, 나중에 그 가지의 기록까지 지워도 가지의 마지막 내용이 남습니다.</p>
+</section>
+
+<section>
+<h2>제안을 따르면 잃는 것</h2>
+<table>
+<thead>
+<tr><th>잃는 것</th><th>설명</th><th>대응</th></tr>
+</thead>
+<tbody>
+<tr><td>먼 이동의 속도</td><td>기록 하나를 SQL 한 문장으로 적용합니다. 버전 수천 개를 건너는 이동은 느립니다. 속도는 아직 측정하지 않았습니다.</td><td>측정한 뒤에 느리면 그때 스냅샷을 추가합니다.</td></tr>
+<tr><td>복구 지점</td><td>기록과 테이블이 어긋나 이동이 실패하면 이동 트랜잭션을 롤백합니다. 어긋난 지점 너머로는 이동할 수 없습니다. 스냅샷이 있으면 그 버전으로 직접 갈 수 있습니다.</td><td>백업으로 대응합니다. 필요하면 저장점에 스냅샷을 붙이는 기능을 나중에 추가합니다.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>결정할 내용</h2>
+<blockquote>
+<p>갈림길마다 스냅샷을 찍는 규칙을 없앱니다. 첫 버전에는 스냅샷이 없습니다. 기록을 지우는 기능을 만들 때 가지 끝 스냅샷을 함께 만듭니다.</p>
+</blockquote>
+<p>이 제안에 동의하면 <code>DESIGN.md</code> 의 스냅샷 절에서 "확인 필요" 표시를 지웁니다.</p>
+</section>
+</main>
+</body>
+</html>

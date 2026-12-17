@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sqlsourcing 개요</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/hve4638/classless.css@main/classless.css">
+</head>
+<body>
+<header>
+<h1>sqlsourcing 개요</h1>
+<p>2026-12-01 기준 동작과 시험 결과입니다. 이후 추가한 충돌 검사와 버전별 취소는 <a href="guide.html">소스 읽기 안내</a>에 있습니다.</p>
+</header>
+
+<main>
+<nav>
+<p>문서는 네 개입니다. <a href="overview.html">개요</a>(이 문서), <a href="guide.html">소스 읽기 안내</a>, <a href="source.html">소스 안내</a>, <a href="flows.html">코드 흐름</a>.</p>
+</nav>
+
+<section>
+<h2>목적</h2>
+<p>oxpad(<code>exam-mark</code> 저장소)에서 문서 하나에 쓰던 되돌리기 트리를 SQLite 테이블에 적용했습니다.</p>
+<p><code>m.track</code>으로 등록한 테이블에서 행이 바뀌면 SQLite 트리거가 변경 전후의 값을 기록합니다. 이 기록을 쓰기 단위로 묶어 버전 사이를 이동합니다.</p>
+<figure>
+<svg viewBox="0 0 720 280" role="img" aria-label="앱, History, 드라이버 어댑터, SQLite 파일의 관계">
+<defs><marker id="ov-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<rect x="10" y="100" width="100" height="60" rx="4"/>
+<rect x="170" y="100" width="150" height="60" rx="4"/>
+<rect x="380" y="100" width="110" height="60" rx="4"/>
+<rect x="550" y="14" width="160" height="252" rx="4" stroke-dasharray="5 4"/>
+<rect x="570" y="52" width="120" height="44" rx="4"/>
+<rect x="570" y="127" width="120" height="44" rx="4"/>
+<rect x="570" y="202" width="120" height="44" rx="4"/>
+<line x1="110" y1="130" x2="170" y2="130" marker-end="url(#ov-a)"/>
+<line x1="320" y1="130" x2="380" y2="130" marker-end="url(#ov-a)"/>
+<line x1="490" y1="118" x2="570" y2="78" marker-end="url(#ov-a)"/>
+<line x1="490" y1="142" x2="570" y2="220" marker-end="url(#ov-a)" stroke-dasharray="5 4"/>
+<line x1="630" y1="96" x2="630" y2="127" marker-end="url(#ov-a)"/>
+<line x1="630" y1="171" x2="630" y2="202" marker-end="url(#ov-a)"/>
+</g>
+<g font-size="13" text-anchor="middle">
+<text x="60" y="135">앱</text>
+<text x="245" y="126">History</text>
+<text x="245" y="146" font-size="11">run, undo, goto, compress</text>
+<text x="435" y="126">Driver</text>
+<text x="435" y="146" font-size="11">어댑터</text>
+<text x="630" y="36">SQLite 파일</text>
+<text x="630" y="79">사용자 테이블</text>
+<text x="630" y="154">기록 트리거</text>
+<text x="630" y="229">_h_ 테이블</text>
+<text x="140" y="122" font-size="11">SQL</text>
+<text x="500" y="84" font-size="11">읽기, 쓰기</text>
+<text x="512" y="204" font-size="11">버전, 이동</text>
+</g>
+</svg>
+<figcaption>앱의 SQL은 사용자 테이블에 그대로 실행됩니다. 트리거가 바뀐 행을 <code>_h_</code> 테이블에 적습니다. 점선 화살표는 라이브러리가 버전을 만들거나 이동할 때 <code>_h_</code> 테이블을 직접 읽고 쓰는 경로입니다.</figcaption>
+</figure>
+</section>
+
+<section>
+<h2>첫 쓰기와 되돌리기</h2>
+<p>아래 예시는 <code>app.db</code> 파일이 아직 없는 상태에서 처음 실행한다고 가정합니다. 파일이 이미 있으면 마이그레이션은 다시 적용되지 않고, 버전 번호는 이전 기록에 이어집니다.</p>
+<pre><code>import { Database } from 'bun:sqlite';
+import { openHistory, bunSqlite } from 'sqlsourcing';
+
+const db = openHistory(bunSqlite(new Database('app.db')), {
+    migrations: [
+        (m) =&gt; {
+            m.exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT, author TEXT)`);
+            m.track('docs', { body: 'weak', author: 'keep' });
+        },
+    ],
+});
+
+db.run('INSERT INTO docs (title, body) VALUES (?, ?)', ['인사', '안']);   // 버전 2
+db.run('UPDATE docs SET body = ? WHERE id = ?', ['안녕', 1]);            // 버전 3
+db.all('SELECT title, body FROM docs');                                  // 읽기는 SQLite 그대로
+db.undo();                                                               // 버전 2 의 내용으로</code></pre>
+<p>마이그레이션도 버전을 하나 만듭니다. 그래서 위에서 마이그레이션이 버전 1이고, 첫 쓰기가 버전 2입니다.</p>
+<h3>되돌릴 수 있는 범위</h3>
+<p>버전은 <code>m.track</code>으로 등록한 테이블의 행이 실제로 바뀌었을 때만 생깁니다. 되돌리기는 등록한 테이블만 되돌립니다. 아래 결과는 실행해서 확인했습니다.</p>
+<table>
+<thead>
+<tr><th>쓰기</th><th>버전</th><th>undo의 결과</th></tr>
+</thead>
+<tbody>
+<tr><td>등록한 테이블의 행이 바뀐 쓰기</td><td>하나 생깁니다</td><td>그 변경이 되돌아갑니다.</td></tr>
+<tr><td>값이 그대로인 UPDATE</td><td>생기지 않습니다. <code>head</code>도 그대로입니다.</td><td>이 쓰기는 건너뛰고 그 앞의 버전을 되돌립니다.</td></tr>
+<tr><td>등록하지 않은 테이블만 바꾼 쓰기</td><td>생기지 않습니다. 변경은 커밋됩니다.</td><td>이 변경은 되돌릴 수 없습니다.</td></tr>
+<tr><td>등록한 테이블과 등록하지 않은 테이블을 함께 바꾼 <code>transaction</code></td><td>하나 생깁니다. 등록한 테이블의 변경만 기록합니다.</td><td>등록한 테이블만 되돌아갑니다. 등록하지 않은 테이블은 바뀐 값 그대로 남습니다.</td></tr>
+</tbody>
+</table>
+<p>함께 되돌아가야 하는 테이블은 모두 등록해야 합니다.</p>
+<p>다른 런타임에서는 어댑터만 바꿉니다. <code>node:sqlite</code>에는 <code>nodeSqlite</code>를 쓰고, <code>better-sqlite3</code>에는 <code>betterSqlite3</code>를 씁니다.</p>
+</section>
+
+<section>
+<h2>사용례</h2>
+<p>아래 코드는 위의 <code>docs</code> 테이블을 그대로 씁니다. 모든 예시는 세 드라이버에서 실행해서 확인했습니다.</p>
+
+<h3>1. 편집기의 되돌리기와 다시 실행</h3>
+<p>아래 <code>UPDATE</code>로 본문이 바뀌면 버전이 하나 생깁니다. <code>undo</code>는 부모 버전으로 갑니다. <code>redo</code>는 되돌린 버전으로 다시 갑니다.</p>
+<pre><code>db.run('UPDATE docs SET body = ? WHERE id = ?', ['안녕하세요', 1]);
+db.undo();   // body 는 고치기 전의 값
+db.redo();   // body 는 '안녕하세요'
+db.undo();   // 더 돌아갈 수 없으면 false 를 돌려줍니다</code></pre>
+
+<h3>2. 여러 문장을 한 단계로 묶기</h3>
+<p><code>transaction</code> 안에서 등록한 테이블을 바꾼 쓰기는 모두 버전 하나가 됩니다. 함수가 오류를 던지면 쓰기는 모두 취소되고 버전도 생기지 않습니다.</p>
+<pre><code>db.transaction(() =&gt; {
+    db.run('INSERT INTO docs (title, body) VALUES (?, ?)', ['부록', '']);
+    db.run('UPDATE docs SET title = ? WHERE id = ?', ['본문', 1]);
+}, { label: '부록 추가' });
+db.undo();   // 두 문장이 함께 되돌아갑니다</code></pre>
+
+<h3>3. 가지를 만들어 두 안을 비교하기</h3>
+<p>이전 버전으로 간 뒤에 새로 쓰면 새 가지가 생깁니다. 원래 가지는 지워지지 않습니다. <code>goto</code>는 다른 가지의 버전으로도 갑니다.</p>
+<pre><code>const base = db.head;
+db.run('UPDATE docs SET body = ? WHERE id = ?', ['첫째 안', 1]);
+const planA = db.head;
+
+db.goto(base);
+db.run('UPDATE docs SET body = ? WHERE id = ?', ['둘째 안', 1]);   // 새 가지
+const planB = db.head;
+
+db.goto(planA);   // body 는 '첫째 안'
+db.goto(planB);   // body 는 '둘째 안'</code></pre>
+<figure>
+<svg viewBox="0 0 520 190" role="img" aria-label="base 버전에서 planA 와 planB 로 갈라지는 버전 트리">
+<g stroke="currentColor" stroke-width="2">
+<line x1="64" y1="60" x2="136" y2="60"/><line x1="164" y1="60" x2="236" y2="60"/><line x1="264" y1="60" x2="336" y2="60"/>
+<line x1="260" y1="70" x2="340" y2="130"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<circle cx="50" cy="60" r="14"/><circle cx="150" cy="60" r="14"/><circle cx="250" cy="60" r="14"/><circle cx="350" cy="60" r="14"/><circle cx="350" cy="140" r="14"/>
+</g>
+<g font-size="12" text-anchor="middle">
+<text x="50" y="64">0</text><text x="150" y="64">…</text><text x="250" y="64">n</text><text x="350" y="64" font-size="10">n+1</text><text x="350" y="144" font-size="10">n+2</text>
+<text x="50" y="32">처음 상태</text><text x="250" y="32">base</text><text x="350" y="32">planA</text><text x="350" y="176">planB</text>
+<text x="440" y="64">첫째 안</text><text x="440" y="144">둘째 안</text>
+</g>
+</svg>
+<figcaption>버전은 부모를 따라 트리를 이룹니다. <code>base</code>는 자식이 둘이므로 갈림길입니다.</figcaption>
+</figure>
+
+<h3>4. 버전에 이름 붙이기</h3>
+<p><code>savePoint</code>는 현재 버전에 이름을 붙입니다. 이름 붙인 버전은 압축해도 사라지지 않습니다.</p>
+<pre><code>const draft = db.savePoint('초안');
+db.run('UPDATE docs SET body = ? WHERE id = ?', ['고친 글', 1]);
+db.goto(draft.version);        // 초안으로 돌아갑니다
+db.savePoints();               // [{ id, version, name: '초안', at }]</code></pre>
+
+<h3>5. 기록 목록 보여 주기</h3>
+<p><code>versions</code>는 모든 버전을 id 순서로 돌려줍니다. 앱은 <code>parent</code>로 트리를 그리고 <code>label</code>로 설명을 보여 줍니다.</p>
+<pre><code>for (const v of db.versions()) {
+    console.log(v.id, v.parent, v.kind, v.label, new Date(v.at));
+}</code></pre>
+
+<h3>6. 오래된 기록 줄이기</h3>
+<p><code>compress</code>는 이어진 버전을 하나로 합칩니다. 중간 버전은 사라지고, 남은 버전에서 읽는 행의 값과 타입은 그대로입니다.</p>
+<pre><code>db.compress('weak', { olderThan: 10 * 60 * 1000 });               // 10분이 지난 본문 수정을 합칩니다
+db.compress('strong', { olderThan: 30 * 24 * 60 * 60 * 1000 });   // 30일이 지난 버전을 더 많이 합칩니다</code></pre>
+<p>어느 버전을 합칠지는 열 등급이 정합니다. 위의 <code>docs</code> 테이블에서는 다음과 같습니다.</p>
+<table>
+<thead>
+<tr><th>바뀐 열</th><th>등급</th><th>약한 압축</th><th>강한 압축</th></tr>
+</thead>
+<tbody>
+<tr><td>body</td><td>weak</td><td>앞 버전과 합칩니다</td><td>앞 버전과 합칩니다</td></tr>
+<tr><td>title</td><td>지정 없음</td><td>합치지 않습니다</td><td>앞 버전과 합칩니다</td></tr>
+<tr><td>author, 행 추가, 행 삭제</td><td>keep</td><td>합치지 않습니다</td><td>합치지 않습니다</td></tr>
+</tbody>
+</table>
+<p>표의 "합치지 않습니다"는 그 버전이 앞 버전을 흡수하지 않는다는 뜻입니다. 그래서 그 변경의 직전 시점은 항상 남습니다. 뒤에 오는 버전이 합칠 수 있는 등급이면, 뒤의 버전이 이 버전을 흡수합니다.</p>
+<p>행 추가와 행 삭제는 모든 열을 바꾼 것으로 계산합니다. 그래서 테이블에 <code>keep</code> 열이 하나라도 있으면 행 추가와 행 삭제는 <code>keep</code> 등급입니다.</p>
+
+<h3>7. 테이블 구조 바꾸기</h3>
+<p>테이블을 만들거나 고치는 일은 <code>migrations</code> 목록에서만 합니다. 새 항목은 목록의 끝에 추가합니다. 라이브러리는 아직 적용하지 않은 항목만 순서대로 적용합니다.</p>
+<pre><code>const migrations = [
+    (m) =&gt; {
+        m.exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT, author TEXT)`);
+        m.track('docs', { body: 'weak', author: 'keep' });
+    },
+    (m) =&gt; {   // 나중에 추가한 항목
+        m.exec(`ALTER TABLE docs ADD COLUMN tags TEXT`);
+    },
+];</code></pre>
+<p>마이그레이션보다 앞의 버전으로는 돌아갈 수 없습니다. 그 버전의 기록은 예전 테이블 구조로 적혀 있기 때문입니다.</p>
+<p>마이그레이션 함수는 동기 함수여야 합니다. <code>async</code> 함수를 넘기면 <code>openHistory</code>가 오류를 내고 그 단계를 취소합니다.</p>
+
+<h3>8. 검색 색인을 함께 맞추기</h3>
+<p>FTS 같은 가상 테이블은 기록할 수 없습니다. 앱은 색인을 맞추는 트리거를 직접 만들고 <code>replayTrigger</code>로 등록합니다. 등록한 트리거는 되돌리기 중에도 실행됩니다. 그래서 색인이 테이블 내용을 따라갑니다.</p>
+<pre><code>(m) =&gt; {
+    m.exec(`CREATE VIRTUAL TABLE docs_fts USING fts5(body)`);
+    m.exec(`INSERT INTO docs_fts (rowid, body) SELECT id, body FROM docs`);   // 이미 있는 행을 색인에 넣는다
+    m.exec(`CREATE TRIGGER docs_fts_i AFTER INSERT ON docs BEGIN
+        INSERT INTO docs_fts (rowid, body) VALUES (new.id, new.body);
+    END`);
+    m.exec(`CREATE TRIGGER docs_fts_u AFTER UPDATE ON docs BEGIN
+        DELETE FROM docs_fts WHERE rowid = old.id;
+        INSERT INTO docs_fts (rowid, body) VALUES (new.id, new.body);
+    END`);
+    m.exec(`CREATE TRIGGER docs_fts_d AFTER DELETE ON docs BEGIN
+        DELETE FROM docs_fts WHERE rowid = old.id;
+    END`);
+    m.replayTrigger('docs_fts_i');
+    m.replayTrigger('docs_fts_u');
+    m.replayTrigger('docs_fts_d');
+}</code></pre>
+<ul>
+<li>이 마이그레이션을 추가하는 시점에 <code>docs</code>에 행이 이미 있을 수 있습니다. 그래서 색인을 만든 직후에 기존 행을 한 번 채웁니다. 채우지 않으면 기존 행은 다음에 수정될 때까지 검색되지 않습니다.</li>
+<li>수정 트리거는 예전 <code>id</code>의 색인을 지우고 새 <code>id</code>로 다시 넣습니다. 그래서 <code>id</code>를 바꾸는 수정에서도 색인이 행을 따라갑니다. <code>id</code>만 바꾼 경우와 <code>id</code>와 <code>body</code>를 함께 바꾼 경우를 실행해서 확인했습니다.</li>
+<li>추가, 수정, 삭제 트리거를 모두 등록해야 합니다. 되돌리기는 추가를 삭제로, 삭제를 추가로 적용합니다. 합친 버전을 적용할 때는 다른 행과 UNIQUE 값이나 기본 키가 얽힌 수정이 삭제와 추가로 실행될 수 있습니다.</li>
+</ul>
+</section>
+
+<section>
+<h2>구현과 확인 방법</h2>
+<table>
+<thead>
+<tr><th>항목</th><th>동작</th><th>관련 파일</th></tr>
+</thead>
+<tbody>
+<tr><td>저장 위치</td><td>기록은 같은 파일의 <code>_h_</code> 테이블에 둡니다. 사용자 테이블에 열을 추가하지 않습니다.</td><td>schema.ts</td></tr>
+<tr><td>기록 단위</td><td>등록한 테이블의 행이 바뀌면 <code>run</code>이나 가장 바깥쪽 <code>transaction</code> 단위로 버전을 만듭니다. 이 연결에서는 외래 키 연쇄 삭제와 <code>INSERT OR REPLACE</code>가 지운 행도 기록합니다.</td><td>api.test.ts, risks.test.ts</td></tr>
+<tr><td>버전 이동</td><td>마지막 마이그레이션부터 남아 있는 버전 사이를 이동합니다. 다른 가지로 이동한 뒤에도 행의 값과 타입을 비교합니다.</td><td>fuzz.test.ts</td></tr>
+<tr><td>압축</td><td>남은 버전마다 압축 전후의 테이블 내용을 비교합니다.</td><td>compress.test.ts, fuzz.test.ts</td></tr>
+<tr><td>강제 종료 시험</td><td>쓰기, 이동, 압축 도중에 프로세스를 종료합니다. DB를 다시 열어 작업 전 또는 완료 후 상태와 일치하는지 확인합니다.</td><td>crash.test.ts</td></tr>
+<tr><td>드라이버</td><td><code>bun:sqlite</code>, <code>node:sqlite</code>, <code>better-sqlite3</code> 연결을 각각 어댑터로 감쌉니다.</td><td>drivers.ts</td></tr>
+<tr><td>스키마 변경</td><td>마이그레이션을 목록 순서대로 적용합니다. 한 단계는 트랜잭션 하나입니다.</td><td>migrate.test.ts</td></tr>
+<tr><td>기록 합치기</td><td>행 변경을 합치는 계산을 SQL 실행 코드와 분리했습니다.</td><td>compose.ts</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>당시 구현에서 빠진 기능과 제약</h2>
+<table>
+<thead>
+<tr><th>항목</th><th>구분</th><th>이유 또는 대신 하는 일</th></tr>
+</thead>
+<tbody>
+<tr><td>테이블 구조 변경(DDL)의 기록</td><td>설계에서 뺌</td><td>마이그레이션으로 처리합니다. 마이그레이션보다 앞의 버전으로는 이동하지 않습니다.</td></tr>
+<tr><td>자동 압축</td><td>아직 안 만듦</td><td>앱이 <code>compress</code>를 직접 부릅니다.</td></tr>
+<tr><td>기록 파일 분리</td><td>아직 안 만듦</td><td>기록은 같은 DB 파일의 <code>_h_</code> 테이블에 있습니다.</td></tr>
+<tr><td>기록 삭제와 스냅샷</td><td>아직 안 만듦</td><td>이동에는 스냅샷이 필요 없습니다. 스냅샷은 기록을 지우는 기능을 만들 때 함께 만듭니다.</td></tr>
+<tr><td>비동기 API, PostgreSQL</td><td>아직 안 만듦</td><td>세 드라이버가 모두 동기 방식이어서 API도 동기 방식입니다. PostgreSQL에는 비동기 진입점이 따로 필요합니다.</td></tr>
+<tr><td>SQL 방언을 감추는 층</td><td>설계에서 뺌</td><td>구현이 SQLite 하나뿐입니다. 지금 나누면 추측으로 나누게 됩니다.</td></tr>
+<tr><td>읽기 함수에서 쓰기를 막는 일</td><td>설계에서 뺌</td><td>막는 설정을 바꿀 때마다 SQLite가 준비한 문장을 모두 버립니다. 쓰기 한 번이 190µs로 늘어서 뺐습니다. <code>get</code>이나 <code>all</code>로 실행한 쓰기는 <code>external</code> 버전으로 묶입니다.</td></tr>
+<tr><td>동시 편집의 충돌 검출과 병합</td><td>설계에서 뺌</td><td>SQL의 뜻을 바꾸지 않습니다. 두 연결이 같은 행을 읽고 차례로 저장하면 나중 쓰기가 앞의 쓰기를 덮습니다. 앱이 조건을 넣어서 막습니다. 방법은 제약 절에 있습니다.</td></tr>
+<tr><td>사용자마다 따로 되돌리기</td><td>기능 없음</td><td>현재 위치는 파일에 하나입니다. 한 연결의 <code>undo</code>는 다른 연결이 쓴 버전도 되돌립니다.</td></tr>
+<tr><td>가지 병합</td><td>기능 없음</td><td>가지는 서로 독립입니다. 두 가지의 변경을 합치는 기능은 없습니다.</td></tr>
+<tr><td>실행한 SQL의 저장</td><td>설계에서 뺌</td><td>버전의 설명은 앱이 <code>label</code>로 넘깁니다. 복원에는 쓰지 않습니다.</td></tr>
+<tr><td>기본 키가 없는 테이블, 가상 테이블, 뷰의 기록</td><td>제약</td><td><code>track</code>이 오류를 냅니다. rowid는 VACUUM 때 바뀔 수 있어서 행을 찾는 데 쓰지 않습니다.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>용어</h2>
+<table>
+<thead>
+<tr><th>용어</th><th>뜻</th></tr>
+</thead>
+<tbody>
+<tr><td>버전</td><td>쓰기 한 번(또는 <code>transaction</code> 하나)이 만든 시점입니다. DB 전체가 번호 체계 하나를 씁니다. 버전은 부모를 따라 트리를 이룹니다.</td></tr>
+<tr><td>기록</td><td><code>_h_log</code>의 한 행입니다. 한 버전에서 행 하나가 어떻게 바뀌었는지를 열마다 이전 값과 새 값으로 담습니다.</td></tr>
+<tr><td>현재 위치(head)</td><td>지금 테이블 내용이 해당하는 버전입니다.</td></tr>
+<tr><td>갈림길</td><td>자식 버전이 둘 이상인 버전입니다.</td></tr>
+<tr><td>이동</td><td>되돌리기, 다시 실행, 다른 가지로 가기를 함께 이르는 말입니다.</td></tr>
+<tr><td>등급</td><td>열마다 정하는 압축 허용 정도입니다. <code>weak</code>, 지정 없음, <code>keep</code>의 세 단계입니다.</td></tr>
+<tr><td>합친 버전</td><td>압축이 이어진 버전 여러 개를 하나로 만든 버전입니다.</td></tr>
+<tr><td>밖의 쓰기</td><td>라이브러리의 <code>run</code>과 <code>transaction</code>을 거치지 않은 쓰기입니다. 다음 쓰기나 이동 때 <code>external</code> 버전 하나로 묶입니다.</td></tr>
+<tr><td>바닥(floor)</td><td>마지막 마이그레이션 버전입니다. 이보다 앞으로는 이동하지 않고 압축하지도 않습니다.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>공개 API</h2>
+<p>계약의 원본은 <code>src/types.ts</code>와 <code>src/index.ts</code>의 문서 주석입니다.</p>
+<table>
+<thead>
+<tr><th>이름</th><th>하는 일</th></tr>
+</thead>
+<tbody>
+<tr><td>openHistory(driver, { migrations })</td><td>연결에 기록 기능을 붙이고 <code>History</code>를 돌려줍니다.</td></tr>
+<tr><td>bunSqlite, nodeSqlite, betterSqlite3</td><td>이미 연 연결을 <code>Driver</code>로 감쌉니다.</td></tr>
+<tr><td>run(sql, params?, { label }?)</td><td>쓰기 문장 하나를 실행하고 버전 하나로 기록합니다.</td></tr>
+<tr><td>get, all</td><td>조회합니다. SQLite가 지원하는 SQL을 그대로 씁니다.</td></tr>
+<tr><td>transaction(fn, { label }?)</td><td><code>fn</code> 안의 쓰기를 버전 하나로 묶습니다. <code>fn</code>은 동기 함수여야 합니다.</td></tr>
+<tr><td>head, versions()</td><td>현재 위치와 모든 버전입니다.</td></tr>
+<tr><td>undo(), redo(), goto(version)</td><td>버전 사이를 이동합니다.</td></tr>
+<tr><td>savePoint(name), savePoints(), removeSavePoint(id)</td><td>이름 붙인 버전을 다룹니다.</td></tr>
+<tr><td>compress(level, { olderThan }?)</td><td>이어진 버전을 합칩니다. 사라진 버전 수를 돌려줍니다.</td></tr>
+<tr><td>close()</td><td>연결을 닫습니다.</td></tr>
+<tr><td>HistoryError</td><td>라이브러리가 스스로 찾아낸 문제입니다. SQL 오류는 드라이버의 오류 그대로 전달합니다.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section>
+<h2>검증 결과와 속도</h2>
+<table>
+<thead>
+<tr><th>실행</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>pnpm test (node:sqlite, better-sqlite3)</td><td>66개 통과(드라이버마다 33개)</td></tr>
+<tr><td>pnpm test:bun (bun:sqlite)</td><td>33개 통과</td></tr>
+<tr><td>무작위 시험 150회</td><td>세 드라이버에서 통과. bun에서는 버전 4365개 중 2198개를 합쳤고, 이동 뒤 비교 18956번이 모두 같았습니다.</td></tr>
+<tr><td>강제 종료 시험(모든 문장 앞, 저널과 WAL)</td><td>세 드라이버에서 통과</td></tr>
+</tbody>
+</table>
+<p>아래 속도는 메모리 DB에서 잰 값입니다. 세 드라이버의 값이 비슷합니다.</p>
+<table>
+<thead>
+<tr><th>항목</th><th>그냥 SQLite</th><th>라이브러리</th></tr>
+</thead>
+<tbody>
+<tr><td>쓰기 1번, 문장마다 버전 하나</td><td>약 2µs</td><td>약 32µs</td></tr>
+<tr><td>쓰기 1번, transaction 안</td><td>약 1µs</td><td>약 8µs</td></tr>
+<tr><td>읽기 1번</td><td>약 1µs</td><td>같음</td></tr>
+<tr><td>되돌리기 1번</td><td></td><td>0.15ms(외래 키 꺼짐) ~ 0.5ms(켜짐)</td></tr>
+<tr><td>버전 10000개를 건너 이동</td><td></td><td>0.35 ~ 0.47초</td></tr>
+<tr><td>버전 20000개 압축</td><td></td><td>0.45 ~ 0.63초</td></tr>
+</tbody>
+</table>
+<p>문장마다 버전을 만들면 쓰기 한 번에 약 30µs가 더 걸렸습니다. 이 측정에는 파일을 디스크에 동기화하는 시간이 포함되지 않습니다.</p>
+</section>
+
+<section>
+<h2>알아 둘 제약</h2>
+<ul>
+<li>기록하는 테이블에는 기본 키가 있어야 합니다.</li>
+<li>기본 키 값이 NULL이거나 실수(REAL)인 행은 기록할 수 없습니다. 그런 행을 쓰는 문장은 SQL 오류로 실패합니다. SQLite는 <code>INTEGER PRIMARY KEY</code>가 아닌 기본 키 열에 NULL을 허용하므로, 기본 키 열에는 <code>NOT NULL</code>을 붙이는 것이 좋습니다. 기본 키가 아닌 열의 실수는 자리수를 잃지 않고 복원됩니다.</li>
+<li>기록하는 테이블에 앱이 만든 트리거는 이동 중에 실행되지 않습니다. <code>replayTrigger</code>로 등록한 트리거만 실행됩니다.</li>
+<li>기록하는 테이블에 건 TEMP 트리거가 자신을 실행시킨 행을 다시 고치면 안 됩니다. SQLite는 TEMP 트리거를 기록 트리거보다 먼저 실행합니다. 그래서 기록의 순서가 뒤바뀌고, 그 버전을 되돌리려고 하면 오류가 납니다. 그런 트리거는 TEMP가 아닌 트리거로 만듭니다.</li>
+<li><code>foreign_keys</code>의 기본값은 드라이버마다 다릅니다. 라이브러리는 이 설정을 바꾸지 않습니다. 앱이 연결을 넘기기 전에 정합니다.</li>
+<li>열 이름에 큰따옴표나 역슬래시가 있으면 기록할 수 없습니다.</li>
+<li>마이그레이션에서 테이블 이름을 바꾸면 새 이름으로 <code>track</code>을 다시 불러야 합니다.</li>
+<li>이름이 <code>_h_</code>로 시작하는 테이블과 트리거는 라이브러리가 씁니다. TEMP 테이블에도 이 이름을 쓰면 안 됩니다.</li>
+<li>이름이 <code>json_each</code>인 테이블이나 뷰는 만들 수 없습니다. 이동과 압축이 같은 이름의 SQLite 함수를 쓰고, SQLite는 테이블을 먼저 찾습니다.</li>
+<li>기록하는 테이블과 같은 이름의 TEMP 테이블이 연결에 있으면, 스키마 이름이 없는 앱의 SQL은 TEMP 테이블에 씁니다. 그 쓰기는 기록되지 않습니다. 이동은 항상 파일의 테이블을 바꿉니다.</li>
+<li>SQL의 <code>last_insert_rowid()</code>는 라이브러리의 내부 작업이 바꾸지 않습니다. SQL의 <code>changes()</code>는 보존하지 않습니다. <code>run</code>이 끝난 뒤에 바뀐 행 수가 필요하면 <code>run</code>이 돌려준 <code>changes</code>를 씁니다.</li>
+<li>같은 파일에 쓰는 다른 연결이 <code>INSERT OR REPLACE</code> 같은 교체 쓰기를 하면, 그 연결도 <code>PRAGMA recursive_triggers = ON</code>을 실행해야 합니다. 이 설정이 꺼져 있으면 교체로 지워진 행이 기록되지 않고, 되돌려도 복원되지 않습니다. 자세한 내용은 <a href="flows.html">코드 흐름</a> 문서의 7절에 있습니다.</li>
+<li>이동은 기록하는 테이블만 바꿉니다. 외래 키 검사를 켠 연결에서는, 기록하지 않는 테이블과 외래 키로 이어진 행을 지우거나 되살려서 제약을 어기게 되는 이동을 거부합니다. 그런 테이블은 함께 <code>track</code>해야 합니다.</li>
+<li><code>transaction</code>이나 마이그레이션의 함수 안에서 <code>COMMIT</code>, <code>ROLLBACK</code>을 실행하면 안 됩니다. <code>INSERT OR ROLLBACK</code>처럼 SQLite가 트랜잭션 전체를 되돌리는 오류가 나면, 함수가 그 오류를 잡아도 그 뒤의 문장은 모두 <code>HistoryError</code>로 실패합니다.</li>
+<li>여러 연결이 같은 파일에 쓸 때, 오래된 내용으로 저장하는 쓰기는 앱이 막습니다. 방법은 두 가지입니다. 첫째, <code>transaction</code> 하나 안에서 <code>head</code>와 내용을 함께 읽어 두고, 저장하는 <code>transaction</code> 안에서 <code>head</code>가 달라졌으면 오류를 던집니다. <code>head</code>와 내용을 따로 읽으면, 그 사이에 다른 연결이 쓰고 되돌렸을 때 오래된 쓰기가 통과합니다. 쓰는 <code>transaction</code> 안에서 읽을 때는 마지막 쓰기 뒤에 읽습니다. 둘째, 값과 <code>typeof(body)</code>를 함께 읽어 두고 <code>UPDATE ... WHERE id = ? AND typeof(body) = ? AND body COLLATE BINARY IS ?</code>처럼 조건에 넣습니다. 이 경우 바뀐 행이 0이면 버전이 생기지 않습니다. <code>typeof</code>를 빼면 정수 1과 실수 1.0을, 그리고 바이트가 같은 글과 BLOB을 같다고 봅니다. <code>COLLATE BINARY</code>를 빼면 <code>NOCASE</code> 열에서 대소문자만 바뀐 값을 같다고 봅니다. <code>node:sqlite</code>는 U+0000이 든 글을 그 앞까지만 돌려줍니다. 그런 글이 있을 수 있으면 <code>CAST(body AS BLOB)</code>으로 읽고 비교합니다. 둘째 방법은 값의 종류마다 조건이 붙습니다. 값의 종류를 가리지 않고 막으려면 첫째 방법을 씁니다. 1씩 늘리는 개정 번호 열은 조건으로 쓰지 않습니다. 되돌린 뒤에 새 가지를 쓰면 같은 번호가 다른 내용에 붙습니다.</li>
+<li>같은 값이 한 기록의 새 값과 다음 기록의 이전 값으로 두 번 저장됩니다. 압축이 이 중복을 줄입니다.</li>
+</ul>
+<p>설계 결정의 근거와 측정 방법은 저장소 루트의 <code>DESIGN.md</code>에 있습니다.</p>
+</section>
+</main>
+</body>
+</html>

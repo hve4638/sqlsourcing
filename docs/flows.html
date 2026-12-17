@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sqlsourcing 코드 흐름</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/hve4638/classless.css@main/classless.css">
+</head>
+<body>
+<header>
+<h1>sqlsourcing 코드 흐름</h1>
+<p>열기, 쓰기, 이동, 압축, 마이그레이션이 실행되는 순서를 그림으로 설명합니다. 2026-12-01 기준입니다.</p>
+</header>
+
+<main>
+<nav>
+<p>문서는 네 개입니다. <a href="overview.html">개요</a>, <a href="guide.html">소스 읽기 안내</a>, <a href="source.html">소스 안내</a>, <a href="flows.html">코드 흐름</a>(이 문서).</p>
+<p>이 문서는 2026-12-01 기준입니다. 쓰기와 열기의 설명은 지금 코드와 다릅니다. 지금 코드의 설명은 <a href="guide.html">소스 읽기 안내</a>에 있습니다.</p>
+</nav>
+
+<section>
+<h2>예시 테이블</h2>
+<p>이 문서의 예시는 모두 아래 테이블을 씁니다. <code>body</code> 열만 <code>weak</code> 등급입니다. 표에 나온 버전 번호와 기록은 실제로 실행해서 얻은 값입니다.</p>
+<pre><code>const db = openHistory(driver, {
+    migrations: [(m) =&gt; {
+        m.exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)`);
+        m.track('docs', { body: 'weak' });
+    }],
+});</code></pre>
+</section>
+
+<section>
+<h2>1. 열기</h2>
+<figure>
+<svg viewBox="0 0 740 110" role="img" aria-label="openHistory 의 다섯 단계">
+<defs><marker id="fl-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<rect x="8" y="25" width="124" height="60" rx="4"/><rect x="156" y="25" width="124" height="60" rx="4"/><rect x="304" y="25" width="124" height="60" rx="4"/><rect x="452" y="25" width="124" height="60" rx="4"/><rect x="600" y="25" width="124" height="60" rx="4"/>
+<line x1="132" y1="55" x2="156" y2="55" marker-end="url(#fl-a1)"/><line x1="280" y1="55" x2="304" y2="55" marker-end="url(#fl-a1)"/><line x1="428" y1="55" x2="452" y2="55" marker-end="url(#fl-a1)"/><line x1="576" y1="55" x2="600" y2="55" marker-end="url(#fl-a1)"/>
+</g>
+<g font-size="13" text-anchor="middle">
+<text x="70" y="50">PRAGMA</text><text x="70" y="70" font-size="10">recursive_triggers = ON</text>
+<text x="218" y="50">install</text><text x="218" y="70" font-size="11">_h_ 테이블 만들기</text>
+<text x="366" y="50">migrate</text><text x="366" y="70" font-size="11">새 항목만 적용</text>
+<text x="514" y="50">refreshTriggers</text><text x="514" y="70" font-size="11">트리거 정의 비교</text>
+<text x="662" y="50">HistoryDb</text><text x="662" y="70" font-size="11">돌려주기</text>
+</g>
+</svg>
+<figcaption><code>openHistory</code>가 하는 일입니다. 파일은 <code>src/index.ts</code>입니다.</figcaption>
+</figure>
+<ol>
+<li><code>recursive_triggers</code>를 켭니다. 이 설정이 있어야 <code>INSERT OR REPLACE</code>가 지우는 행도 기록됩니다. 이 설정은 파일에 저장되지 않고 연결마다 따로 적용됩니다.</li>
+<li><code>install</code>은 <code>_h_meta</code> 테이블이 없을 때만 <code>_h_</code> 테이블을 만듭니다. 저장된 형식 번호가 라이브러리보다 크면 오류를 냅니다. 작으면 라이브러리의 번호로 올립니다.</li>
+<li><code>migrate</code>는 <code>_h_meta</code>의 <code>schema</code> 값을 읽습니다. 이 값은 적용한 마이그레이션의 수입니다. 목록에서 그 뒤의 항목만 적용합니다.</li>
+<li>기록 트리거의 정의를 이 판의 라이브러리가 만드는 정의와 비교합니다. 다르면 다시 만듭니다. 예전 판이 만든 DB를 열 때 필요합니다.</li>
+<li><code>HistoryDb</code>를 만들어서 돌려줍니다. 버전과 현재 위치는 모두 DB 파일에 있으므로 객체에는 상태가 거의 없습니다.</li>
+</ol>
+</section>
+
+<section>
+<h2>2. 쓰기</h2>
+<p><code>run</code>은 <code>transaction</code>에 문장 하나를 넘기는 것과 같습니다. 그래서 쓰기의 흐름은 하나입니다.</p>
+<figure>
+<svg viewBox="0 0 760 420" role="img" aria-label="쓰기 한 번의 순서도">
+<defs><marker id="fl-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<rect x="10" y="10" width="120" height="30" rx="4"/><rect x="160" y="10" width="120" height="30" rx="4"/><rect x="330" y="10" width="120" height="30" rx="4"/><rect x="480" y="10" width="120" height="30" rx="4"/><rect x="630" y="10" width="120" height="30" rx="4"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="3 5">
+<line x1="70" y1="40" x2="70" y2="405"/><line x1="220" y1="40" x2="220" y2="405"/><line x1="390" y1="40" x2="390" y2="405"/><line x1="540" y1="40" x2="540" y2="405"/><line x1="690" y1="40" x2="690" y2="405"/>
+</g>
+<rect x="312" y="88" width="442" height="272" rx="6" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="8 4"/>
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<line x1="70" y1="70" x2="220" y2="70" marker-end="url(#fl-a2)"/>
+<line x1="220" y1="108" x2="390" y2="108" marker-end="url(#fl-a2)"/>
+<line x1="220" y1="143" x2="690" y2="143" marker-end="url(#fl-a2)"/>
+<line x1="220" y1="178" x2="690" y2="178" marker-end="url(#fl-a2)"/>
+<line x1="220" y1="213" x2="390" y2="213" marker-end="url(#fl-a2)"/>
+<line x1="390" y1="248" x2="540" y2="248" marker-end="url(#fl-a2)"/>
+<line x1="540" y1="283" x2="690" y2="283" marker-end="url(#fl-a2)"/>
+<line x1="220" y1="318" x2="690" y2="318" marker-end="url(#fl-a2)"/>
+<line x1="220" y1="348" x2="390" y2="348" marker-end="url(#fl-a2)"/>
+<line x1="220" y1="388" x2="70" y2="388" marker-end="url(#fl-a2)" stroke-dasharray="5 4"/>
+</g>
+<g font-size="13" text-anchor="middle">
+<text x="70" y="30">앱</text><text x="220" y="30">HistoryDb</text><text x="390" y="30">사용자 테이블</text><text x="540" y="30">기록 트리거</text><text x="690" y="30">_h_ 테이블</text>
+</g>
+<g font-size="11" text-anchor="start">
+<text x="78" y="64">run(sql, params)</text>
+<text x="228" y="102">① BEGIN IMMEDIATE</text>
+<text x="228" y="137">② 밖의 쓰기를 묶는다</text>
+<text x="228" y="172">③ 새 버전 v 를 만들고 _h_state.version = v</text>
+<text x="228" y="207">④ 사용자 SQL</text>
+<text x="398" y="242">⑤ 바뀐 행마다 실행</text>
+<text x="548" y="277">⑥ _h_log 에 한 행</text>
+<text x="228" y="312">⑦ _h_state.version = NULL, head = v</text>
+<text x="228" y="342">⑧ COMMIT</text>
+<text x="78" y="382">RunResult</text>
+</g>
+<text x="748" y="378" font-size="11" text-anchor="end">긴 점선 상자: 트랜잭션 하나</text>
+</svg>
+<figcaption>쓰기 한 번의 순서입니다. 파일은 <code>src/history.ts</code>의 <code>transaction</code>입니다.</figcaption>
+</figure>
+<ol>
+<li><code>BEGIN IMMEDIATE</code>로 트랜잭션을 엽니다.</li>
+<li>버전이 없는 기록(밖의 쓰기)이 있으면 <code>external</code> 버전 하나로 묶습니다.</li>
+<li>현재 위치를 부모로 하는 새 버전 v를 만듭니다. v를 <code>_h_state.version</code>에 적습니다.</li>
+<li>사용자 SQL을 실행합니다.</li>
+<li>SQLite가 바뀐 행마다 기록 트리거를 실행합니다. 외래 키 연쇄 삭제로 바뀐 행에도 실행합니다.</li>
+<li>트리거는 <code>_h_state.version</code>을 읽어서 <code>_h_log</code>에 한 행을 넣습니다.</li>
+<li><code>_h_state.version</code>을 비웁니다. v에 기록이 있으면 현재 위치를 v로 옮깁니다. 기록이 없으면 v를 지웁니다.</li>
+<li><code>COMMIT</code>합니다. 도중에 오류가 나면 <code>ROLLBACK</code>이 모든 것을 취소합니다.</li>
+</ol>
+<p>현재 위치에 이미 자식 버전이 있으면 v는 새 가지가 됩니다. 새 가지를 만드는 코드는 따로 없습니다.</p>
+
+<h3>기록 한 행의 모양</h3>
+<p>아래는 쓰기 세 번이 남긴 <code>_h_log</code>입니다. 마이그레이션이 버전 1이므로 첫 쓰기는 버전 2입니다.</p>
+<pre><code>db.run(`INSERT INTO docs (title, body) VALUES ('인사', '안')`);     // 버전 2
+db.run(`UPDATE docs SET body = '안녕' WHERE id = 1`);               // 버전 3
+db.run(`UPDATE docs SET title = '인사말' WHERE id = 1`);            // 버전 4</code></pre>
+<table>
+<thead>
+<tr><th>version</th><th>tbl</th><th>op</th><th>pk</th><th>grade</th><th>changes</th></tr>
+</thead>
+<tbody>
+<tr><td>2</td><td>docs</td><td>i</td><td>[1]</td><td>1</td><td>{"id":[null,1],"title":[null,"인사"],"body":[null,"안"]}</td></tr>
+<tr><td>3</td><td>docs</td><td>u</td><td>[1]</td><td>0</td><td>{"body":["안","안녕"]}</td></tr>
+<tr><td>4</td><td>docs</td><td>u</td><td>[1]</td><td>1</td><td>{"title":["인사","인사말"]}</td></tr>
+</tbody>
+</table>
+<ul>
+<li><code>changes</code>는 열마다 이전 값과 새 값을 담습니다. 수정은 바뀐 열만 담습니다. 추가와 삭제는 모든 열을 담습니다.</li>
+<li><code>pk</code>는 행을 찾는 기본 키 값입니다. 수정과 삭제에서는 바뀌기 전의 키입니다.</li>
+<li><code>grade</code>는 바뀐 열의 등급 중 가장 높은 값입니다. <code>weak</code>는 0, 지정 없음은 1, <code>keep</code>은 2입니다.</li>
+<li>BLOB 값과 실수(REAL) 값은 <code>changes</code>에 표시(<code>{"$b":0}</code> 또는 <code>{"$b":1}</code>)만 남습니다. 값의 원본은 <code>_h_blobs</code>에 저장됩니다. JSON에 적으면 실수는 15자리까지만 남아서 0.1 + 0.2가 0.3이 되기 때문입니다.</li>
+</ul>
+</section>
+
+<section>
+<h2>3. 이동</h2>
+<p><code>undo</code>, <code>redo</code>, <code>goto</code>는 목표 버전을 정하는 방법만 다릅니다. 그 뒤의 흐름은 같습니다. 파일은 <code>src/move.ts</code>입니다.</p>
+<table>
+<thead>
+<tr><th>함수</th><th>목표 버전</th></tr>
+</thead>
+<tbody>
+<tr><td>undo</td><td>현재 위치의 부모입니다. 현재 위치가 바닥이면 이동하지 않고 false를 돌려줍니다.</td></tr>
+<tr><td>redo</td><td>현재 위치의 <code>redo</code> 표시가 가리키는 자식입니다. 표시가 없으면 id가 가장 큰 자식입니다. 자식이 없으면 false를 돌려줍니다.</td></tr>
+<tr><td>goto(v)</td><td>v입니다.</td></tr>
+</tbody>
+</table>
+
+<h3>경로 찾기</h3>
+<p>아래 트리에서 현재 위치는 8이고 목표는 10입니다. 버전 5로 돌아간 뒤에 두 번 써서 9와 10이 생겼습니다.</p>
+<figure>
+<svg viewBox="0 0 700 230" role="img" aria-label="버전 8 에서 공통 조상 5 를 거쳐 버전 10 으로 가는 경로">
+<defs><marker id="fl-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<g stroke="currentColor" stroke-width="1.5">
+<line x1="64" y1="70" x2="116" y2="70"/><line x1="144" y1="70" x2="196" y2="70"/><line x1="224" y1="70" x2="276" y2="70"/><line x1="304" y1="70" x2="356" y2="70"/>
+</g>
+<g stroke="currentColor" stroke-width="3" fill="none">
+<line x1="596" y1="70" x2="548" y2="70" marker-end="url(#fl-a3)"/><line x1="516" y1="70" x2="468" y2="70" marker-end="url(#fl-a3)"/><line x1="436" y1="70" x2="388" y2="70" marker-end="url(#fl-a3)"/>
+<line x1="379" y1="81" x2="438" y2="147" marker-end="url(#fl-a3)"/><line x1="464" y1="160" x2="512" y2="160" marker-end="url(#fl-a3)"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<circle cx="50" cy="70" r="14"/><circle cx="130" cy="70" r="14"/><circle cx="210" cy="70" r="14"/><circle cx="290" cy="70" r="14"/><circle cx="370" cy="70" r="14"/><circle cx="450" cy="70" r="14"/><circle cx="530" cy="70" r="14"/><circle cx="610" cy="70" r="14"/>
+<circle cx="450" cy="160" r="14"/><circle cx="530" cy="160" r="14"/>
+</g>
+<g font-size="12" text-anchor="middle">
+<text x="50" y="74">1</text><text x="130" y="74">2</text><text x="210" y="74">3</text><text x="290" y="74">4</text><text x="370" y="74">5</text><text x="450" y="74">6</text><text x="530" y="74">7</text><text x="610" y="74">8</text>
+<text x="450" y="164">9</text><text x="530" y="164">10</text>
+<text x="50" y="40">마이그레이션</text><text x="370" y="40">공통 조상</text><text x="610" y="40">현재 위치</text><text x="576" y="164">목표</text>
+<text x="530" y="108">① 거꾸로 적용: 8, 7, 6</text><text x="490" y="204">② 정방향 적용: 9, 10</text>
+</g>
+</svg>
+<figcaption>굵은 화살표가 이동 경로입니다. 선 하나는 그 선의 오른쪽 버전이 남긴 기록입니다.</figcaption>
+</figure>
+<p>자식 버전의 id는 항상 부모보다 큽니다. 그래서 두 버전 중 id가 큰 쪽을 부모로 올리는 일을 반복하면 공통 조상에서 만납니다.</p>
+<table>
+<thead>
+<tr><th>a(현재 쪽)</th><th>b(목표 쪽)</th><th>큰 쪽</th><th>한 일</th></tr>
+</thead>
+<tbody>
+<tr><td>8</td><td>10</td><td>b</td><td>정방향 목록에 10을 넣고 b를 9로 올립니다.</td></tr>
+<tr><td>8</td><td>9</td><td>b</td><td>정방향 목록에 9를 넣고 b를 5로 올립니다.</td></tr>
+<tr><td>8</td><td>5</td><td>a</td><td>거꾸로 목록에 8을 넣고 a를 7로 올립니다.</td></tr>
+<tr><td>7</td><td>5</td><td>a</td><td>거꾸로 목록에 7을 넣고 a를 6으로 올립니다.</td></tr>
+<tr><td>6</td><td>5</td><td>a</td><td>거꾸로 목록에 6을 넣고 a를 5로 올립니다.</td></tr>
+<tr><td>5</td><td>5</td><td></td><td>만났습니다. 5가 공통 조상입니다.</td></tr>
+</tbody>
+</table>
+<p>공통 조상이 바닥보다 앞이면 목표는 마지막 마이그레이션보다 앞에 있습니다. 이때는 오류를 내고 아무것도 바꾸지 않습니다.</p>
+
+<h3>이동 한 번의 순서</h3>
+<ol>
+<li>외래 키 검사가 켜져 있으면 끕니다. 연쇄 삭제가 만든 변경도 기록에 이미 있습니다. 켜 둔 채로 적용하면 같은 변경이 두 번 일어납니다. 이 설정은 트랜잭션 밖에서만 바꿀 수 있습니다.</li>
+<li><code>BEGIN IMMEDIATE</code>로 트랜잭션을 엽니다.</li>
+<li>밖의 쓰기를 묶습니다.</li>
+<li>목표를 정하고 경로를 찾습니다. <code>undo</code>이면 떠나는 버전을 부모의 <code>redo</code>에 적습니다.</li>
+<li>기록하는 테이블에 걸린 사용자 트리거를 뗍니다. <code>replayTrigger</code>로 등록한 트리거는 그대로 둡니다.</li>
+<li><code>_h_state.recording</code>을 0으로 바꿉니다. 이 값이 0이면 기록 트리거가 아무것도 적지 않습니다.</li>
+<li>거꾸로 목록의 버전을 가까운 것부터 거꾸로 적용합니다. 그다음에 정방향 목록의 버전을 오래된 것부터 적용합니다.</li>
+<li><code>recording</code>을 1로 되돌리고 사용자 트리거를 같은 정의로 다시 만듭니다. 그 테이블의 기록 트리거도 다시 만듭니다. 기록 트리거가 사용자 트리거보다 먼저 실행되어야 기록의 순서가 맞기 때문입니다.</li>
+<li>현재 위치를 목표로 옮기고 <code>COMMIT</code>합니다.</li>
+<li>외래 키 검사를 원래대로 켭니다.</li>
+</ol>
+
+<h3>기록 하나를 적용하는 문장</h3>
+<p>기록 하나는 SQL 문장 하나가 됩니다. 거꾸로 적용할 때는 연산을 반대로 바꾸고 이전 값을 씁니다.</p>
+<table>
+<thead>
+<tr><th>기록</th><th>정방향</th><th>거꾸로</th></tr>
+</thead>
+<tbody>
+<tr><td>i, pk [1]</td><td>새 값으로 INSERT</td><td>DELETE WHERE id = 1</td></tr>
+<tr><td>u, pk [1], {"body":["안","안녕"]}</td><td>UPDATE SET body = '안녕' WHERE id = 1</td><td>UPDATE SET body = '안' WHERE id = 1</td></tr>
+<tr><td>d, pk [1]</td><td>DELETE WHERE id = 1</td><td>이전 값으로 INSERT</td></tr>
+</tbody>
+</table>
+<ul>
+<li>값은 JS로 꺼내지 않습니다. 문장이 <code>_h_log</code>에서 <code>json_extract</code>로 직접 꺼내 씁니다. JS 숫자를 거치면 1.0이 1이 되고 큰 정수가 깨지기 때문입니다.</li>
+<li>문장마다 바뀐 행이 정확히 1개인지 확인합니다. 아니면 기록과 테이블이 어긋난 것입니다. 이때는 <code>HistoryError</code>를 던지고 트랜잭션 전체를 취소합니다.</li>
+<li>수정이 기본 키를 바꿨으면, 거꾸로 적용할 때는 바뀐 뒤의 키로 행을 찾습니다.</li>
+<li>합치지 않은 버전은 기록을 원래 순서대로 적용합니다. 거꾸로 갈 때는 역순으로 적용합니다.</li>
+</ul>
+
+<h3>다시 실행이 가는 곳</h3>
+<p>위 트리의 버전 5에는 자식이 6과 9로 둘 있습니다. <code>redo</code>가 어느 쪽으로 가는지는 <code>_h_versions.redo</code> 열이 정합니다.</p>
+<table>
+<thead>
+<tr><th>직전에 한 일</th><th>버전 5의 redo 표시</th><th>버전 5에서 redo가 가는 곳</th></tr>
+</thead>
+<tbody>
+<tr><td>6에서 undo</td><td>6</td><td>6</td></tr>
+<tr><td>9에서 undo</td><td>9</td><td>9</td></tr>
+<tr><td>5에서 새로 써서 11이 생김</td><td>지워짐</td><td>나중에 goto(5)로 돌아오면 가장 최근 자식인 11</td></tr>
+<tr><td>5에서 밖의 쓰기가 <code>external</code> 버전으로 묶임</td><td>지워짐</td><td>나중에 goto(5)로 돌아오면 그 <code>external</code> 버전</td></tr>
+<tr><td>표시된 버전이 압축으로 사라짐</td><td>그 버전을 흡수한 버전</td><td>흡수한 버전</td></tr>
+</tbody>
+</table>
+<p><code>goto</code>는 표시를 바꾸지 않습니다.</p>
+</section>
+
+<section>
+<h2>4. 합친 버전의 적용</h2>
+<p>압축이 만든 합친 버전에는 행마다 처음 값과 마지막 값만 남습니다. 기록의 순서에는 의미가 없습니다. 이 기록을 순서대로 적용하면 중간 상태가 제약을 어길 수 있습니다.</p>
+<p>예를 들어 <code>code</code> 열에 UNIQUE 제약이 있고, 합친 버전이 두 행의 <code>code</code>를 맞바꿨다고 가정합니다. 기록은 "1번 행: A에서 B로"와 "2번 행: B에서 A로"입니다. 첫 기록을 먼저 적용하면 두 행이 모두 B가 되어서 UNIQUE 제약을 어깁니다.</p>
+<p>그래서 합친 버전은 지우기, 고치기, 넣기의 세 단계로 적용합니다. 고치기 단계는 다시 둘로 나뉩니다.</p>
+<ol>
+<li>지울 행을 지웁니다.</li>
+<li>고칠 행을 제자리에서 UPDATE 문장으로 고쳐 봅니다. 기록 순서로 한 번, 거꾸로 한 번 시도합니다. 다른 행과 겹쳐서 제약에 걸린 행은 미룹니다.</li>
+<li>미룬 행을 바뀐 값으로 임시 테이블에 옮겼다가 다시 넣습니다.</li>
+<li>넣을 행을 넣습니다.</li>
+</ol>
+<p>대부분의 수정은 2번에서 끝납니다. 값을 한 칸씩 민 수정(1을 2로, 2를 3으로)은 한쪽 순서에서는 겹치고 반대 순서에서는 겹치지 않습니다. 그래서 두 방향으로 시도합니다. 위의 맞바꾸기는 어느 순서로도 겹치므로 3번으로 갑니다.</p>
+<table>
+<thead>
+<tr><th>단계</th><th>원래 테이블 (id, code)</th><th>임시 테이블</th></tr>
+</thead>
+<tbody>
+<tr><td>시작</td><td>(1, A), (2, B)</td><td>없음</td></tr>
+<tr><td>2. 제자리에서 고쳐 봅니다</td><td>(1, A), (2, B). 두 행이 모두 제약에 걸려서 그대로입니다.</td><td>없음</td></tr>
+<tr><td>3-1. 미룬 행을 바뀐 값으로 임시 테이블에 옮깁니다</td><td>비어 있음</td><td>(1, B), (2, A)</td></tr>
+<tr><td>3-2. 원래 테이블에 다시 넣습니다</td><td>(1, B), (2, A)</td><td>지움</td></tr>
+</tbody>
+</table>
+<p>임시 테이블에는 제약이 없습니다. 3번에서 원래 테이블의 중간 상태는 항상 최종 상태의 일부입니다. 그래서 제약을 어기지 않습니다. 기본 키를 맞바꾼 경우도 같은 방법으로 처리됩니다.</p>
+<p>제자리에서 먼저 고치는 이유는 <code>replayTrigger</code>로 등록한 트리거입니다. 2번에서 고친 행은 트리거가 수정으로 봅니다. 3번으로 간 행은 트리거가 삭제와 추가로 봅니다. 그래서 한 테이블을 맞추는 트리거는 추가, 수정, 삭제를 모두 등록해야 합니다.</p>
+<p>제약에 걸린 UPDATE 문장은 그 문장만 취소되고 트랜잭션은 계속됩니다. 문장에는 <code>OR ABORT</code>를 붙입니다. <code>UNIQUE ON CONFLICT REPLACE</code>로 선언한 열에서 겹친 행이 오류 없이 지워지는 일을 막기 위해서입니다.</p>
+</section>
+
+<section>
+<h2>5. 압축</h2>
+<p>압축은 이어진 버전을 버전 하나로 합칩니다. 파일은 <code>src/compress.ts</code>와 <code>src/compose.ts</code>입니다.</p>
+
+<h3>어느 버전을 합치는가</h3>
+<p>버전 v의 등급은 v의 기록 중 가장 높은 등급입니다. v의 등급이 기준보다 낮으면 v가 부모 버전을 흡수합니다. 기준은 약한 압축에서 1이고 강한 압축에서 2입니다. 아래 경우에는 흡수하지 않습니다.</p>
+<table>
+<thead>
+<tr><th>조건</th><th>이유</th></tr>
+</thead>
+<tbody>
+<tr><td>부모가 현재 위치입니다</td><td>지금 테이블 내용에 해당하는 버전은 사라지면 안 됩니다.</td></tr>
+<tr><td>부모에게 자식이 둘 이상입니다</td><td>갈림길이 사라지면 다른 가지가 출발점을 잃습니다.</td></tr>
+<tr><td>부모가 이름 붙인 버전입니다</td><td>앱이 그 버전으로 돌아오려고 표시한 버전입니다.</td></tr>
+<tr><td>부모가 바닥이거나 바닥보다 앞입니다</td><td>그 기록은 예전 테이블 구조로 적혀 있습니다.</td></tr>
+<tr><td>v나 부모가 <code>olderThan</code>보다 최근에 만들어졌습니다</td><td>최근 버전은 한 단계씩 되돌릴 수 있게 남깁니다. 시계가 뒤로 조정되면 자식의 시각이 부모보다 이를 수 있어서 둘 다 확인합니다.</td></tr>
+</tbody>
+</table>
+<figure>
+<svg viewBox="0 0 700 250" role="img" aria-label="약한 압축 전과 후의 버전 줄">
+<defs><marker id="fl-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<g stroke="currentColor" stroke-width="1.5" fill="none">
+<line x1="64" y1="60" x2="131" y2="60"/><line x1="159" y1="60" x2="226" y2="60"/><line x1="254" y1="60" x2="321" y2="60"/><line x1="349" y1="60" x2="416" y2="60"/><line x1="444" y1="60" x2="511" y2="60"/><line x1="539" y1="60" x2="606" y2="60"/>
+<line x1="64" y1="200" x2="321" y2="200"/><line x1="349" y1="200" x2="606" y2="200"/>
+<path d="M131 118V126H349V118"/><path d="M416 118V126H634V118"/>
+<line x1="240" y1="126" x2="326" y2="188" marker-end="url(#fl-a4)"/><line x1="525" y1="126" x2="611" y2="188" marker-end="url(#fl-a4)"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<circle cx="50" cy="60" r="14"/><circle cx="145" cy="60" r="14"/><circle cx="240" cy="60" r="14"/><circle cx="335" cy="60" r="14"/><circle cx="430" cy="60" r="14"/><circle cx="525" cy="60" r="14"/><circle cx="620" cy="60" r="14"/>
+<circle cx="50" cy="200" r="14"/><circle cx="335" cy="200" r="14"/><circle cx="620" cy="200" r="14"/>
+</g>
+<g font-size="12" text-anchor="middle">
+<text x="50" y="64">1</text><text x="145" y="64">2</text><text x="240" y="64">3</text><text x="335" y="64">4</text><text x="430" y="64">5</text><text x="525" y="64">6</text><text x="620" y="64">7</text>
+<text x="50" y="204">1</text><text x="335" y="204">4</text><text x="620" y="204">7</text>
+<text x="620" y="32">현재 위치</text>
+<text x="50" y="92" font-size="11">마이그레이션</text><text x="145" y="92" font-size="11">행 추가</text><text x="240" y="92" font-size="11">body</text><text x="335" y="92" font-size="11">body</text><text x="430" y="92" font-size="11">title</text><text x="525" y="92" font-size="11">body</text><text x="620" y="92" font-size="11">body</text>
+<text x="145" y="108" font-size="11">등급 1</text><text x="240" y="108" font-size="11">등급 0</text><text x="335" y="108" font-size="11">등급 0</text><text x="430" y="108" font-size="11">등급 1</text><text x="525" y="108" font-size="11">등급 0</text><text x="620" y="108" font-size="11">등급 0</text>
+<text x="335" y="234" font-size="11">2, 3, 4 를 합친 버전</text><text x="620" y="234" font-size="11">5, 6, 7 을 합친 버전</text>
+</g>
+<g font-size="12" text-anchor="start">
+<text x="10" y="20">압축 전</text><text x="10" y="165">약한 압축 후</text>
+</g>
+</svg>
+<figcaption>버전 3과 4는 등급이 0이어서 부모를 흡수합니다. 버전 5는 등급이 1이어서 부모 4를 흡수하지 않습니다. 버전 2의 부모는 바닥이므로 흡수하지 않습니다.</figcaption>
+</figure>
+<p>흡수는 줄을 따라 이어집니다. 3이 2를 흡수하고, 4가 그 결과를 다시 흡수합니다. 남는 번호는 줄의 마지막 버전의 번호입니다. 위 예시에서 약한 압축은 버전 4개를 없앴습니다. 그 뒤에 강한 압축을 하면 버전 7이 버전 4를 흡수해서 버전 하나가 더 사라집니다.</p>
+
+<h3>기록을 합치는 계산</h3>
+<p>합친 버전 안에서는 같은 행의 기록이 하나가 됩니다. 열마다 처음 이전 값과 마지막 새 값만 남깁니다. 아래는 위 그림에서 실제로 얻은 결과입니다.</p>
+<table>
+<thead>
+<tr><th>시점</th><th>version</th><th>op</th><th>changes</th></tr>
+</thead>
+<tbody>
+<tr><td>압축 전</td><td>2</td><td>i</td><td>{"id":[null,1],"title":[null,"인사"],"body":[null,"안"]}</td></tr>
+<tr><td>압축 전</td><td>3</td><td>u</td><td>{"body":["안","안녕"]}</td></tr>
+<tr><td>압축 전</td><td>4</td><td>u</td><td>{"body":["안녕","안녕하세요"]}</td></tr>
+<tr><td>압축 후</td><td>4</td><td>i</td><td>{"id":[null,1],"title":[null,"인사"],"body":[null,"안녕하세요"]}</td></tr>
+</tbody>
+</table>
+<p>기록 두 개가 같은 행을 가리킬 때의 결과는 다음과 같습니다.</p>
+<table>
+<thead>
+<tr><th>앞의 기록</th><th>뒤의 기록</th><th>합친 결과</th></tr>
+</thead>
+<tbody>
+<tr><td>추가</td><td>수정</td><td>추가. 값은 마지막 값입니다.</td></tr>
+<tr><td>추가</td><td>삭제</td><td>기록이 사라집니다.</td></tr>
+<tr><td>수정</td><td>수정</td><td>수정. 처음 값과 같아진 열은 뺍니다. 남은 열이 없으면 기록이 사라집니다.</td></tr>
+<tr><td>수정</td><td>삭제</td><td>삭제. 이전 값은 수정하기 전의 값입니다.</td></tr>
+<tr><td>삭제</td><td>같은 키로 추가</td><td>수정</td></tr>
+</tbody>
+</table>
+<ul>
+<li>수정이 기본 키를 바꿔도 같은 행으로 따라갑니다. 계산은 "지금 그 키로 있는 행"의 표를 유지합니다.</li>
+<li>이미 합친 버전을 다시 합칠 때는 그 버전의 기록을 한 덩어리로 읽습니다. 덩어리 안의 모든 기록은 덩어리 직전 상태에서 행을 찾습니다.</li>
+<li>값은 JSON 텍스트 그대로 비교합니다. BLOB과 실수는 <code>_h_blobs</code>의 값을 SQL로 비교합니다.</li>
+</ul>
+
+<h3>압축 한 번의 순서</h3>
+<ol>
+<li><code>BEGIN IMMEDIATE</code>로 트랜잭션을 열고 밖의 쓰기를 묶습니다.</li>
+<li>바닥보다 뒤의 버전을 모두 읽습니다. 버전마다 등급, 자식 수, 이름이 붙었는지를 함께 읽습니다.</li>
+<li>id 순서로 보면서 흡수할 줄을 메모리에서 만듭니다.</li>
+<li>줄마다 기록을 읽어서 합치는 계산을 합니다.</li>
+<li>합친 기록을 줄의 마지막 버전에 새로 넣습니다. <code>_h_blobs</code>의 행은 새 기록으로 옮깁니다.</li>
+<li>예전 기록과 중간 버전을 지웁니다. 마지막 버전의 부모를 줄의 첫 버전의 부모로 바꾸고 <code>merged</code>를 1로 표시합니다.</li>
+<li><code>COMMIT</code>합니다.</li>
+</ol>
+</section>
+
+<section>
+<h2>6. 마이그레이션</h2>
+<p>마이그레이션 하나는 트랜잭션 하나입니다. 파일은 <code>src/migrate.ts</code>입니다.</p>
+<ol>
+<li>외래 키 검사가 켜져 있으면 끕니다. 테이블을 새로 만들어서 옮기는 변경에 필요합니다.</li>
+<li><code>BEGIN IMMEDIATE</code>로 트랜잭션을 엽니다. 적용한 수를 다시 읽어서, 다른 연결이 이 단계를 먼저 적용했으면 건너뜁니다. 그다음에 밖의 쓰기를 묶습니다.</li>
+<li>기록 트리거를 모두 지웁니다. 트리거가 열을 가리키고 있으면 그 열을 지우거나 이름을 바꾸는 <code>ALTER TABLE</code>이 실패하기 때문입니다.</li>
+<li>앱이 넘긴 마이그레이션 함수를 실행합니다. 이때의 데이터 변경은 기록되지 않습니다. 함수가 Promise를 돌려주면 오류를 내고 이 단계를 취소합니다.</li>
+<li>지금 테이블 구조에 맞는 기록 트리거를 다시 만듭니다. 없어진 테이블은 기록 목록에서 뺍니다.</li>
+<li>외래 키 검사가 켜져 있었으면 <code>foreign_key_check</code>로 한 번 검사합니다. 어긴 행이 있으면 오류를 내고 이 단계를 취소합니다.</li>
+<li><code>migration</code> 버전을 만들고 현재 위치와 바닥을 그 버전으로 옮깁니다. 적용한 수를 1 늘립니다.</li>
+<li><code>COMMIT</code>합니다.</li>
+</ol>
+<figure>
+<svg viewBox="0 0 680 150" role="img" aria-label="마이그레이션 버전 4 가 바닥인 버전 줄">
+<g stroke="currentColor" stroke-width="1.5" fill="none">
+<line x1="74" y1="70" x2="136" y2="70"/><line x1="164" y1="70" x2="226" y2="70"/><line x1="254" y1="70" x2="316" y2="70"/><line x1="344" y1="70" x2="406" y2="70"/><line x1="434" y1="70" x2="496" y2="70"/><line x1="524" y1="70" x2="586" y2="70"/>
+<line x1="285" y1="14" x2="285" y2="136" stroke-dasharray="5 4"/>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<rect x="46" y="56" width="28" height="28"/><circle cx="150" cy="70" r="14"/><circle cx="240" cy="70" r="14"/><rect x="316" y="56" width="28" height="28"/><circle cx="420" cy="70" r="14"/><circle cx="510" cy="70" r="14"/><circle cx="600" cy="70" r="14"/>
+</g>
+<g font-size="12" text-anchor="middle">
+<text x="60" y="74">1</text><text x="150" y="74">2</text><text x="240" y="74">3</text><text x="330" y="74">4</text><text x="420" y="74">5</text><text x="510" y="74">6</text><text x="600" y="74">7</text>
+<text x="60" y="40">마이그레이션</text><text x="350" y="40">바닥(floor)</text><text x="600" y="40">현재 위치</text>
+<text x="150" y="120">갈 수 없는 버전</text><text x="465" y="120">이동과 압축의 대상</text>
+</g>
+</svg>
+<figcaption>네모는 마이그레이션 버전입니다. 버전 4까지는 돌아갈 수 있습니다. 버전 4에서 <code>undo</code>는 false를 돌려줍니다. 버전 1, 2, 3으로 <code>goto</code>하면 오류가 납니다.</figcaption>
+</figure>
+</section>
+
+<section>
+<h2>7. 밖의 쓰기</h2>
+<p>기록 트리거는 DB 파일에 있습니다. 그래서 다른 프로그램이 같은 파일에 쓰거나, 앱이 연결을 직접 써도 트리거가 실행됩니다. 이때는 열린 버전이 없으므로 기록의 <code>version</code>이 NULL로 남습니다.</p>
+<table>
+<thead>
+<tr><th>순서</th><th>한 일</th><th>_h_log 의 새 기록</th><th>현재 위치</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>라이브러리를 거치지 않고 UPDATE를 실행하고 커밋합니다.</td><td>version = NULL</td><td>11 (그대로)</td></tr>
+<tr><td>2</td><td>앱이 <code>db.run</code>을 부릅니다. 라이브러리가 먼저 NULL 기록을 버전 12(<code>external</code>)로 묶습니다.</td><td>version = 12</td><td>12</td></tr>
+<tr><td>3</td><td><code>db.run</code>의 쓰기가 버전 13이 됩니다.</td><td>version = 13</td><td>13</td></tr>
+</tbody>
+</table>
+<p>쓰기, 이동, 이름 붙이기, 압축, 마이그레이션은 모두 시작할 때 이 묶기를 합니다. 밖의 쓰기는 한 단계씩 되돌릴 수 없지만 기록은 남습니다.</p>
+
+<h3>밖의 변경이 보이는 시점</h3>
+<p>아래 표는 위 예시의 순서 1 직후를 시작점으로 합니다. 현재 위치는 11이고, 밖의 UPDATE가 방금 커밋되었습니다. <code>db.run</code> 열과 <code>undo()</code> 열은 같은 시작점에서 서로 다른 일을 한 결과입니다.</p>
+<table>
+<thead>
+<tr><th>보는 방법</th><th>시작점: 밖의 쓰기가 커밋된 직후</th><th>시작점에서 db.run으로 다른 행을 바꾼 직후</th><th>시작점에서 undo()를 부른 직후</th></tr>
+</thead>
+<tbody>
+<tr><td><code>get</code>, <code>all</code>로 읽은 테이블 내용</td><td>밖의 쓰기가 바꾼 값이 보입니다.</td><td>밖의 쓰기가 바꾼 값과 <code>db.run</code>이 바꾼 값이 보입니다.</td><td>밖의 쓰기를 하기 전의 값이 보입니다.</td></tr>
+<tr><td><code>head</code></td><td>11 (그대로)</td><td>13</td><td>11</td></tr>
+<tr><td><code>versions()</code></td><td>12가 없습니다.</td><td>12(<code>external</code>)와 13(<code>normal</code>)이 있습니다.</td><td>12(<code>external</code>)가 있습니다. 12는 11의 자식으로 남습니다.</td></tr>
+</tbody>
+</table>
+<p><code>head</code>와 <code>versions()</code>는 읽기만 하므로 묶기를 하지 않습니다. 그래서 시작점에서는 테이블 내용이 <code>head</code> 버전의 내용과 다릅니다.</p>
+<p>시작점에서 <code>undo</code>를 부르면 두 가지 일이 차례로 일어납니다. 먼저 밖의 쓰기가 버전 12로 묶이고 현재 위치가 12가 됩니다. 그다음에 12에서 부모인 11로 되돌아갑니다. 그 뒤에 <code>redo</code>를 부르면 12로 가고, 밖의 쓰기가 바꾼 값이 다시 보입니다.</p>
+
+<h3>밖의 연결이 지켜야 할 조건</h3>
+<p>기록 트리거는 파일에 있지만 <code>recursive_triggers</code> 설정은 연결마다 따로입니다. SQLite는 이 설정이 꺼진 연결에서 교체로 지워지는 행에 삭제 트리거를 실행하지 않습니다. 교체 쓰기는 <code>INSERT OR REPLACE</code>, <code>REPLACE INTO</code>, <code>UPDATE OR REPLACE</code>입니다.</p>
+<p>아래는 기본 키가 1인 행이 있을 때 다른 연결이 같은 키로 <code>INSERT OR REPLACE</code>를 실행한 결과입니다. 세 드라이버에서 같았습니다.</p>
+<table>
+<thead>
+<tr><th>밖의 연결의 recursive_triggers</th><th>남은 기록</th><th>undo 뒤의 테이블</th></tr>
+</thead>
+<tbody>
+<tr><td>ON</td><td>삭제와 추가</td><td>교체 전의 행이 복원됩니다.</td></tr>
+<tr><td>OFF</td><td>추가만</td><td>행이 없습니다. 교체 전의 행은 복원되지 않고 오류도 나지 않습니다.</td></tr>
+</tbody>
+</table>
+<p>그래서 같은 파일에 교체 쓰기를 하는 연결은 모두 <code>PRAGMA recursive_triggers = ON</code>을 실행해야 합니다. 라이브러리는 자기 연결에만 이 설정을 켭니다. 다른 연결의 설정은 검사하지 못합니다.</p>
+</section>
+
+<section>
+<h2>8. 도중에 죽었을 때</h2>
+<p>쓰기, 이동, 압축, 마이그레이션 한 단계는 각각 트랜잭션 하나 안에서 실행됩니다. 사용자 트리거를 떼고 붙이는 DDL도 그 안에 있습니다. 프로세스가 도중에 죽으면 SQLite가 다음에 파일을 열 때 트랜잭션 전체를 취소합니다. 라이브러리에는 복구 코드가 없습니다.</p>
+<figure>
+<svg viewBox="0 0 700 150" role="img" aria-label="트랜잭션 안에서 죽으면 하기 전 상태, COMMIT 뒤에 죽으면 한 뒤 상태">
+<defs><marker id="fl-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<rect x="30" y="50" width="130" height="34"/><rect x="160" y="50" width="280" height="34"/><rect x="440" y="50" width="100" height="34"/>
+<line x1="160" y1="14" x2="160" y2="46" marker-end="url(#fl-a5)"/><line x1="230" y1="14" x2="230" y2="46" marker-end="url(#fl-a5)"/><line x1="300" y1="14" x2="300" y2="46" marker-end="url(#fl-a5)"/><line x1="370" y1="14" x2="370" y2="46" marker-end="url(#fl-a5)"/><line x1="440" y1="14" x2="440" y2="46" marker-end="url(#fl-a5)"/><line x1="610" y1="14" x2="610" y2="46" marker-end="url(#fl-a5)"/>
+<line x1="230" y1="50" x2="230" y2="84" stroke-dasharray="3 4"/><line x1="300" y1="50" x2="300" y2="84" stroke-dasharray="3 4"/><line x1="370" y1="50" x2="370" y2="84" stroke-dasharray="3 4"/>
+<path d="M30 96V104H445V96"/><path d="M545 96V104H680V96"/>
+</g>
+<g font-size="12" text-anchor="middle">
+<text x="95" y="72">BEGIN IMMEDIATE</text><text x="195" y="72">문장</text><text x="265" y="72">문장</text><text x="335" y="72">문장</text><text x="405" y="72">문장</text><text x="490" y="72">COMMIT</text>
+<text x="237" y="126">여기서 죽으면 하기 전 상태</text><text x="612" y="126">한 뒤 상태</text>
+</g>
+</svg>
+<figcaption>아래로 향한 화살표는 프로세스를 죽인 지점입니다. 모두 문장과 문장 사이입니다. <code>COMMIT</code> 문장 앞에서 죽으면 하기 전 상태이고, <code>COMMIT</code>이 끝난 뒤에 죽으면 한 뒤 상태입니다.</figcaption>
+</figure>
+<p><code>src/crash.test.ts</code>는 자식 프로세스를 SQL 문장 직전에 <code>SIGKILL</code>로 죽입니다. 그 뒤에 파일을 다시 열어서 사용자 테이블, 트리거 정의, 기록 테이블을 비교합니다. 저널 방식과 WAL 방식에서 결과는 항상 하기 전 상태 또는 한 뒤 상태였습니다.</p>
+<p>트랜잭션 밖에 있는 것은 두 가지입니다. 외래 키 설정과 합친 버전을 적용할 때 쓰는 임시 테이블입니다. 둘 다 연결에만 속하고 파일에는 남지 않습니다.</p>
+<p>문장 하나를 실행하는 도중에 죽는 경우와 정전은 시험하지 않았습니다. 이 범위는 SQLite의 저널이 맡습니다.</p>
+</section>
+</main>
+</body>
+</html>

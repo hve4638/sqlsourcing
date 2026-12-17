@@ -1,0 +1,17 @@
+.env
+.vscode
+
+src/
+coverage/
+
+tsconfig.json
+rollup.config.js
+vitest.config.ts
+
+*.tgz
+# 문서와 시제품
+proto/
+docs/
+DESIGN.md
+INLAY.md
+.inlay
