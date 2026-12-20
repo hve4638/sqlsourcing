@@ -4,7 +4,7 @@ import type { Driver } from './types';
 import { ConflictError, HistoryError } from './types';
 import { atomic, discarded, fold, ident, INT, keepRowid, mainTrigger, table, text, withoutForeignKeys } from './sql';
 import { columns, renewTriggers, tableInfo, type TableInfo } from './schema';
-import { absorbExternal, floorOf, headOf, parentOf, route, seal, setHead, unversioned } from './versions';
+import { absorbExternal, checkScope, floorOf, headOf, parentOf, pendingBoundary, redoOf, route, seal, setHead, setRedo, unversioned } from './versions';
 import { clash } from './changes';
 
 interface Log {
@@ -21,22 +21,19 @@ interface Step {
     redo?: number;
 }
 
-export function goto(d: Driver, target: number): void {
-    moveAtomically(d, () => ({ target }));
+export function goto(d: Driver, scope: string, target: number): void {
+    moveAtomically(d, scope, () => ({ target }));
 }
 
-export function undo(d: Driver): boolean {
+export function undo(d: Driver, scope: string): boolean {
     // 떠나온 버전을 부모에 적어 둔다. 다시 실행이 그 가지로 돌아온다.
-    return moveAtomically(d, (head) => (head === floorOf(d) ? undefined : { target: parentOf(d, head)!, redo: head }));
+    return moveAtomically(d, scope, (head) => (head === floorOf(d, scope) ? undefined : { target: parentOf(d, scope, head)!, redo: head }));
 }
 
-export function redo(d: Driver): boolean {
-    return moveAtomically(d, (head) => {
-        // 적어 둔 버전이 압축으로 사라졌거나 표시가 없으면 가장 최근 자식으로 간다.
-        const next = d.get(`SELECT coalesce(
-            (SELECT c.id FROM _h_versions v JOIN _h_versions c ON c.id = v.redo AND c.parent = v.id WHERE v.id = ?),
-            (SELECT max(id) FROM _h_versions WHERE parent = ?)) AS v`, [head, head]) as { v: number | null };
-        return next.v === null ? undefined : { target: Number(next.v) };
+export function redo(d: Driver, scope: string): boolean {
+    return moveAtomically(d, scope, (head) => {
+        const next = redoOf(d, scope, head);
+        return next === undefined ? undefined : { target: next };
     });
 }
 
@@ -49,7 +46,7 @@ type Moved = Map<string, Touched>;
  * 이동한 테이블과 기록하지 않는 테이블 사이의 외래 키가 어긋났으면 던진다.
  * `apart` 는 버전 하나만 취소한 경우다. 기록하는 테이블끼리의 외래 키도 검사하고, 어긋났으면 `ConflictError` 를 던진다.
  */
-// WHY: 이동은 외래 키 동작을 끄고 적용한다. 기록하는 테이블끼리는 한 버전의 상태로 함께 돌아가므로 제약이 지켜진다.
+// WHY: 이동은 외래 키 동작을 끄고 적용한다. 같은 고정 네임스페이스에서는 한 버전의 상태로 함께 돌아가므로 제약이 지켜진다.
 //      기록하지 않는 테이블은 그대로 남는다. 그 테이블의 행이 가리키는 행을 이동이 지우면 가리킬 곳이 없는 행이 남는다.
 // WHY: `foreign_key_check` 는 자식 테이블을 처음부터 끝까지 읽는다(100만 행에 40ms 쯤). 그래서 제약이 어긋날 수 있는
 //      변경이 있었던 관계만 검사한다. 부모 쪽은 행을 지웠거나 가리켜지는 열을 고친 경우이고, 자식 쪽은 행을 넣었거나
@@ -58,7 +55,9 @@ type Moved = Map<string, Touched>;
 // WHY: 취소는 버전 하나의 변경만 거꾸로 적용한다. 뒤의 버전이 넣은 자식 행이 그 버전이 넣은 부모 행을 가리키고 있으면,
 //      기록하는 테이블끼리도 제약이 어긋난다. 두 행은 서로 다른 행이어서 같은 곳을 바꿨는지 보는 검사에는 걸리지 않는다.
 function checkForeignKeys(d: Driver, moved: Moved, apart = false): void {
-    const tracked = new Set((d.all('SELECT tbl FROM _h_tables') as { tbl: string }[]).map((t) => fold(t.tbl)));
+    const tables = d.all('SELECT tbl, scope, scope_col FROM _h_tables') as { tbl: string; scope: string; scope_col: string | null }[];
+    const tracked = new Set(tables.map(t => fold(t.tbl)));
+    const fixed = new Map(tables.filter(t => t.scope_col === null).map(t => [fold(t.tbl), t.scope]));
     // WHY: `FROM pragma_foreign_key_list(...)` 로 한 번에 읽지 않는다. 앱에 그 이름의 테이블이 있으면 SQLite 가 그 테이블을
     //      먼저 찾아서 실패한다. PRAGMA 문장을 테이블마다 실행한다. 외래 키는 정의에 REFERENCES 가 있어야만 선언할 수 있으므로
     //      그 낱말이 있는 테이블만 본다.
@@ -76,8 +75,8 @@ function checkForeignKeys(d: Driver, moved: Moved, apart = false): void {
         const c = fold(child), p = fold(parent);
         // 등록한 트리거가 고쳤을 수 있는 테이블은 무엇이 바뀌었는지 모른다. 그 테이블이 든 관계는 모두 검사한다.
         if (indirect.has(c) || indirect.has(p)) suspects.add(child);
-        // 이동에서는 기록하는 테이블끼리 한 버전의 상태로 함께 돌아간다.
-        else if (!apart && tracked.has(c) && tracked.has(p)) continue;
+        // 같은 고정 네임스페이스만 항상 함께 이동한다. 열로 나뉜 테이블은 일부 행만 움직인다.
+        else if (!apart && fixed.has(c) && fixed.get(c) === fixed.get(p)) continue;
         else {
             // moved 에는 기록하는 테이블만 있다.
             const tc = moved.get(c), tp = moved.get(p);
@@ -88,7 +87,7 @@ function checkForeignKeys(d: Driver, moved: Moved, apart = false): void {
     for (const child of suspects) {
         if (d.all(`PRAGMA main.foreign_key_check(${ident(child)})`).length === 0) continue;
         if (apart) throw new ConflictError(`이 버전을 취소하면 테이블 ${child} 에 외래 키 제약을 어기는 행이 남는다. 뒤의 버전이 이 버전의 행에 기대고 있다.`, null, child);
-        throw new HistoryError(`이동하면 테이블 ${child} 에 외래 키 제약을 어기는 행이 남는다. 기록하지 않는 테이블과 외래 키로 이어진 행은 이동으로 지우거나 되살릴 수 없다.`);
+        throw new HistoryError(`이동하면 테이블 ${child} 에 외래 키 제약을 어기는 행이 남는다. 함께 이동하지 않는 행과의 관계를 확인해야 한다.`);
     }
 }
 
@@ -166,9 +165,9 @@ function replayTargets(d: Driver, moved: Moved, tracked: Set<string>): Set<strin
     return targets;
 }
 
-function moveAtomically(d: Driver, decide: (head: number) => Step | undefined): boolean {
+function moveAtomically(d: Driver, scope: string, decide: (head: number) => Step | undefined): boolean {
     // WHY: 외래 키 연쇄 삭제와 연쇄 수정도 기록에 이미 들어 있다. 켜 둔 채로 적용하면 같은 변경이 두 번 일어난다.
-    return keepRowid(d, () => withoutForeignKeys(d, (wasOn) => atomic(d, () => move(d, wasOn, decide))));
+    return keepRowid(d, () => withoutForeignKeys(d, (wasOn) => atomic(d, () => move(d, scope, wasOn, decide))));
 }
 
 /**
@@ -176,14 +175,14 @@ function moveAtomically(d: Driver, decide: (head: number) => Step | undefined): 
  */
 // WHY: 과거의 내용을 따로 만들어 두지 않는다. 이동의 코드를 그대로 쓰고 커밋만 하지 않으면, 다른 연결에는 아무것도 보이지 않는다.
 //      그 대신 `fn` 이 도는 동안 쓰기 잠금을 잡는다.
-export function view<T>(d: Driver, target: number, fn: () => T): T {
+export function view<T>(d: Driver, scope: string, target: number, fn: () => T): T {
     // 읽기만 하므로 외래 키는 검사하지 않는다.
     return keepRowid(d, () => withoutForeignKeys(d, () => discarded(d, () => {
         // WHY: 묶이지 않은 외부 쓰기도 되돌려야 해서 버전 하나로 묶는다. 이 버전은 `fn` 이 끝나면 함께 되돌려져서 없다.
         //      남겨 두면 `fn` 안의 `versions` 에 보이고, 그 번호가 나중에 내용이 다른 버전에 다시 쓰인다. 그래서 이동한 뒤에 지운다.
-        const temp = unversioned(d) ? seal(d, 'external', null) : undefined;
+        const temp = unversioned(d, scope) ? seal(d, scope, 'external', null) : undefined;
         if (target === temp) throw new HistoryError(`버전 ${target} 이 없다.`);
-        move(d, false, () => ({ target }));
+        move(d, scope, false, () => ({ target }));
         if (temp !== undefined) d.run('DELETE FROM _h_versions WHERE id = ?', [temp]);
         return fn();
     })));
@@ -193,19 +192,20 @@ export function view<T>(d: Driver, target: number, fn: () => T): T {
  * 버전 하나의 변경을 거꾸로 적용해서 새 버전으로 기록한다.
  * @returns 새 버전
  */
-export function revert(d: Driver, version: number, label: string | null): number {
+export function revert(d: Driver, scope: string, version: number, label: string | null): number {
     return keepRowid(d, () => withoutForeignKeys(d, (wasOn) => atomic(d, () => {
-        absorbExternal(d);
-        const head = headOf(d);
-        const row = d.get('SELECT merged FROM _h_versions WHERE id = ?', [version]) as { merged: number } | undefined;
+        absorbExternal(d, scope);
+        const head = headOf(d, scope);
+        const boundary = pendingBoundary(d);
+        const row = d.get('SELECT merged FROM _h_versions WHERE id = ? AND scope = ?', [version, scope]) as { merged: number } | undefined;
         if (!row) throw new HistoryError(`버전 ${version} 이 없다.`);
         // WHY: 압축은 버전의 번호를 남긴 채로 앞의 버전들을 그 버전에 합친다. 앱이 쓰기 하나로 기억해 둔 번호가 다른 쓰기까지
         //      담게 된다. 앱이 `versions` 로 먼저 확인해도 그 사이에 다른 연결이 압축할 수 있어서, 쓰기 잠금을 잡은 여기서 본다.
         if (Number(row.merged) === 1) throw new HistoryError(`버전 ${version} 은 압축이 여러 버전을 합친 것이라서 취소할 수 없다.`);
         // 마이그레이션 버전은 모두 바닥 이하다.
-        if (version <= floorOf(d)) throw new HistoryError(`버전 ${version} 은 마이그레이션이거나 그보다 앞이라서 취소할 수 없다.`);
+        if (version <= floorOf(d, scope)) throw new HistoryError(`버전 ${version} 은 마이그레이션이거나 그보다 앞이라서 취소할 수 없다.`);
         const later: number[] = [];
-        for (let v = head; v !== version; v = parentOf(d, v)!) {
+        for (let v = head; v !== version; v = parentOf(d, scope, v)!) {
             if (v < version) throw new HistoryError(`버전 ${version} 은 지금 내용에 들어 있지 않아서 취소할 수 없다. 다른 가지에 있거나 이미 되돌렸다.`);
             later.push(v);
         }
@@ -221,11 +221,12 @@ export function revert(d: Driver, version: number, label: string | null): number
         //      slug 를 바꿨고 뒤의 버전이 예전 slug 로 새 행을 넣었으면, slug 를 되돌리는 수정이 그 새 행을 지운다. 두 행은
         //      키가 달라서 같은 곳을 바꿨는지 보는 검사에 걸리지 않는다. 지워진 행은 기록에 남으므로, 새 기록의 추가와 삭제가
         //      그 버전의 삭제와 추가를 정확히 상쇄하는지 테이블마다 센다.
-        const extra = d.get(`SELECT tbl FROM _h_log WHERE (version IS NULL OR version = ${INT}) AND changes <> '{}'
-            GROUP BY tbl HAVING sum(CASE op WHEN 'i' THEN 1 WHEN 'd' THEN -1 ELSE 0 END) <> 0 LIMIT 1`, [version]) as { tbl: string } | undefined;
+        checkScope(d, scope, boundary);
+        const extra = d.get(`SELECT tbl FROM _h_log WHERE ((version IS NULL AND pending_scope = ?) OR version = ${INT}) AND changes <> '{}'
+            GROUP BY tbl HAVING sum(CASE op WHEN 'i' THEN 1 WHEN 'd' THEN -1 ELSE 0 END) <> 0 LIMIT 1`, [scope, version]) as { tbl: string } | undefined;
         if (extra) throw new ConflictError(`버전 ${version} 을 취소하면 테이블 ${extra.tbl} 의 다른 행이 지워진다. 뒤의 버전이 넣은 행과 UNIQUE 값이 겹치고, 그 제약이 겹친 행을 지우게 되어 있다.`, null, extra.tbl);
         // 합치지 않은 버전에는 기록이 있고, 겹침 검사를 지났으면 거꾸로 적용한 문장이 모두 값을 바꾼다.
-        return seal(d, 'normal', label);
+        return seal(d, scope, 'normal', label);
     })));
 }
 
@@ -272,25 +273,25 @@ function withoutUserTriggers(d: Driver, fn: () => void): void {
 }
 
 /** 열린 트랜잭션 안에서 현재 위치를 옮긴다. `checks` 가 참이면 끝에 외래 키를 검사한다. */
-function move(d: Driver, checks: boolean, decide: (head: number) => Step | undefined): boolean {
-    absorbExternal(d);
-    const head = headOf(d);
+function move(d: Driver, scope: string, checks: boolean, decide: (head: number) => Step | undefined): boolean {
+    absorbExternal(d, scope);
+    const head = headOf(d, scope);
     const step = decide(head);
     if (!step) return false;
-    const { up, down } = route(d, head, step.target);
-    if (step.redo !== undefined) d.run('UPDATE _h_versions SET redo = ? WHERE id = ?', [step.redo, step.target]);
+    const { up, down } = route(d, scope, head, step.target);
+    if (step.redo !== undefined) setRedo(d, scope, step.target, step.redo);
     if (up.length === 0 && down.length === 0) return true;
     withoutUserTriggers(d, () => {
-        d.run('UPDATE _h_state SET recording = 0');
+        d.run('UPDATE _h_state SET recording = 0, replaying = ?', [scope]);
         const info = tableCache(d);
         // 외래 키 검사가 꺼진 연결에서는 이동이 한 일을 모으지 않는다.
         const moved: Moved | undefined = checks ? new Map() : undefined;
         for (const v of up) applyVersion(d, info, moved, v, false);
         for (const v of down) applyVersion(d, info, moved, v, true);
         if (moved) checkForeignKeys(d, moved);
-        d.run('UPDATE _h_state SET recording = 1');
+        d.run('UPDATE _h_state SET recording = 1, replaying = NULL');
     });
-    setHead(d, step.target);
+    setHead(d, scope, step.target);
     return true;
 }
 

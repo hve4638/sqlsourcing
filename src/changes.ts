@@ -12,16 +12,16 @@ const OPS = { i: 'insert', u: 'update', d: 'delete' } as const;
  * 버전 하나의 기록을 행마다 풀어서 돌려준다.
  * @param pending 참이면 아직 버전 번호가 없는 기록(지금 `transaction` 이 쓴 것)을 읽는다.
  */
-export function changesOf(d: Driver, version: number, pending: boolean): Change[] {
+export function changesOf(d: Driver, scope: string, version: number, pending: boolean): Change[] {
     if (!pending) {
         if (version === 0) return [];
-        if (parentOf(d, version) === undefined) throw new HistoryError(`버전 ${version} 이 없다.`);
+        if (parentOf(d, scope, version) === undefined) throw new HistoryError(`버전 ${version} 이 없다.`);
         // WHY: 기록에는 기본 키 열의 이름이 없고 값만 순서대로 있다. 이름은 지금의 스키마에서 읽는데, 마이그레이션이 기본 키를
         //      바꿨으면 그 앞의 기록과 맞지 않는다.
-        if (version < floorOf(d)) throw new HistoryError(`버전 ${version} 은 마지막 마이그레이션보다 앞이라서 내용을 읽을 수 없다.`);
+        if (version < floorOf(d, scope)) throw new HistoryError(`버전 ${version} 은 마지막 마이그레이션보다 앞이라서 내용을 읽을 수 없다.`);
     }
-    const inVersion = pending ? 'l.version IS NULL' : `l.version = ${INT}`;
-    const params = pending ? [] : [version];
+    const inVersion = pending ? 'l.version IS NULL AND l.pending_scope = ?' : `l.version = ${INT}`;
+    const params = pending ? [scope] : [version];
     // WHY: 값을 JSON 글로 읽어서 JS 에서 풀지 않는다. SQL 값으로 꺼내야 드라이버가 테이블의 값과 같은 방식으로 돌려준다.
     //      BLOB, 실수, JSON 을 거치지 못하는 글은 기록에 표시(객체)만 있고 값은 `_h_blobs` 에 있다.
     const cellValue = (n: 0 | 1) => `CASE WHEN json_type(j.value, '$[${n}]') = 'object'
@@ -105,12 +105,12 @@ export function clash(d: Driver, mine: string, params: readonly unknown[], versi
 /**
  * 버전 번호가 없는 기록(지금 `transaction` 이 쓴 것)이, `base` 와 현재 위치 사이의 버전과 같은 곳을 바꿨으면 던진다.
  */
-export function checkBase(d: Driver, base: number): void {
-    const head = headOf(d);
+export function checkBase(d: Driver, scope: string, base: number): void {
+    const head = headOf(d, scope);
     if (base === head) return;
     let between: number[];
     try {
-        const { up, down } = route(d, head, base);
+        const { up, down } = route(d, scope, head, base);
         between = [...up, ...down];
     }
     catch (err) {
@@ -118,6 +118,6 @@ export function checkBase(d: Driver, base: number): void {
         // 압축이 합친 버전의 번호도 여기로 온다. 그 번호가 가리키던 내용은 이제 어느 버전에도 없다.
         throw new ConflictError(`${err.message} 근거로 삼은 버전(base)을 쓸 수 없으므로 내용을 다시 읽어야 한다.`, null, null);
     }
-    const hit = clash(d, 'version IS NULL', [], between);
+    const hit = clash(d, 'version IS NULL AND pending_scope = ?', [scope], between);
     if (hit) throw new ConflictError(`버전 ${hit.version} 이 테이블 ${hit.tbl} 의 같은 곳을 바꿨다. 버전 ${base} 에서 읽은 내용으로 쓴 것이므로 다시 읽어야 한다.`, hit.version, hit.tbl);
 }

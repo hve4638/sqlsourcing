@@ -44,6 +44,10 @@ export interface Driver {
 export type Grade = 'weak' | 'keep';
 export type Grades = Record<string, Grade>;
 
+/** 글과 정수는 서로 다른 이름이다. 정수는 안전한 number 또는 64비트 bigint 로 넘긴다. */
+export type Namespace = string | number | bigint;
+export type ScopeRule = { name: Namespace; column?: never } | { column: string; name?: never };
+
 /** 마이그레이션 안에서 쓰는 도구. 여기서 한 변경은 기록하지 않는다. */
 export interface MigrationContext {
     exec(sql: string): void;
@@ -60,6 +64,13 @@ export interface MigrationContext {
      * @throws {HistoryError} 테이블이 없거나, 기본 키가 없거나, 등급에 없는 열이 있을 때
      */
     track(table: string, grades?: Grades): void;
+    /**
+     * 테이블 전체를 한 이름에 등록하거나({ name }), 행의 열 값으로 이력을 나눈다({ column }).
+     * 열 값은 TEXT 또는 INTEGER 여야 하고 변경할 수 없다. 같은 이름은 여러 테이블에 걸쳐 한 이력을 이룬다.
+     * 과거 행을 독립적으로 복원할 수 있게 기본 키, UNIQUE, 외래 키는 소속별로 설계한다.
+     * 등급과 다시 등록하는 방법은 track 과 같다.
+     */
+    trackScoped(table: string, rule: ScopeRule, grades?: Grades): void;
     /** 테이블의 기록을 멈춘다. 이미 남은 기록은 지우지 않는다. */
     untrack(table: string): void;
     /**
@@ -202,9 +213,16 @@ export interface CompressOptions {
  */
 export interface History {
     /**
+     * 같은 연결에서 지정한 네임스페이스의 이력을 다룬다. openHistory 의 반환값은 기본 이력을 다룬다.
+     * SQL 조회에 조건을 덧붙이지 않는다. run 과 transaction 으로 다른 이력의 행까지 바꾸면 전체를 되돌린다.
+     * 어느 핸들에서든 close 를 부르면 연결이 닫힌다.
+     */
+    scope(name: Namespace): History;
+
+    /**
      * 지금 테이블 내용이 해당하는 버전. 아무 기록도 없으면 0 이다.
      *
-     * 현재 위치는 파일에 하나다. 같은 파일을 연 다른 연결이 쓰거나 이동하면 이 값도 바뀐다.
+     * 현재 위치는 파일의 네임스페이스마다 하나다. 다른 연결이 같은 이력에서 쓰거나 이동하면 이 값도 바뀐다.
      * `transaction` 의 `fn` 안에서는 쓰기 잠금을 잡은 뒤여서 다른 연결이 이 값을 바꿀 수 없다. `fn` 이 기록하는 테이블을
      * 아직 바꾸지 않았으면 시작하기 직전의 값이고, 바꾼 뒤에는 이 `transaction` 이 만드는 버전이다.
      *
@@ -224,7 +242,7 @@ export interface History {
      *
      * 값으로 막는 방법은 조건이 많다. 값의 종류를 가리지 않고 막으려면 버전으로 막는다.
      * - 라이브러리에 맡기기: 읽어 둔 `head` 를 쓰기의 `base` 로 넘긴다(`WriteOptions.base`). 같은 행의 같은 열을 다른 버전이
-     *   바꿨을 때만 거부하므로, 서로 다른 곳을 고친 쓰기는 둘 다 남는다. `head` 를 비교하는 방법은 파일 전체가 단위다.
+     *   바꿨을 때만 거부하므로, 서로 다른 곳을 고친 쓰기는 둘 다 남는다. `head` 를 비교하는 방법은 같은 이력 전체가 단위다.
      */
     readonly head: number;
 
@@ -274,7 +292,7 @@ export interface History {
     /**
      * 버전 목록. id 순서다. 라이브러리 밖에서 한 쓰기는 다음 쓰기나 이동 때 버전이 된다.
      * `transaction` 안에서 부르면, 그 `transaction` 이 기록하는 테이블을 이미 바꿨을 때만 그 버전이 들어 있다.
-     * `options` 가 없으면 모든 버전을 읽는다. 버전이 많은 파일에서 목록을 보여 줄 때는 `last` 로 범위를 정한다.
+     * `options` 가 없으면 이 네임스페이스의 모든 버전을 읽는다. 버전이 많은 파일에서 목록을 보여 줄 때는 `last` 로 범위를 정한다.
      * 한 시점의 목록을 돌려준다. 읽는 도중에 다른 연결이 압축해도 그 전이나 그 뒤의 목록 중 하나다.
      * @throws {HistoryError} `pathTo` 의 버전이 없을 때, `options` 의 값이 0 이상의 정수가 아닐 때
      */
@@ -310,9 +328,9 @@ export interface History {
     /**
      * 부모 버전으로 돌아간다. 그 버전을 다른 연결이 썼어도 되돌린다.
      *
-     * 이동(`undo`, `redo`, `goto`)은 기록하는 테이블만 바꾼다. 연결의 `foreign_keys` 가 켜져 있으면, 기록하지 않는 테이블과
+     * 이동(`undo`, `redo`, `goto`)은 현재 네임스페이스의 기록만 적용한다. 연결의 `foreign_keys` 가 켜져 있으면, 기록하지 않는 테이블과
      * 외래 키로 이어진 행을 지우거나 되살려서 제약을 어기게 되는 이동은 거부한다. 외래 키의 연쇄 동작은 이동 중에 실행되지 않는다.
-     * 기록하는 테이블끼리의 외래 키는 검사하지 않는다. 이동은 그 버전의 내용을 그대로 되살리므로, 외래 키를 끈 연결이
+     * 항상 함께 이동하는 테이블끼리의 외래 키는 검사하지 않는다. 이동은 그 버전의 내용을 그대로 되살리므로, 외래 키를 끈 연결이
      * 제약을 어긴 채로 커밋한 버전으로 가면 그 위반도 다시 나타난다.
      * @returns 더 돌아갈 수 없으면(처음 상태이거나 마이그레이션 버전) false
      * @throws {HistoryError} 기록과 테이블이 어긋났거나, 이동이 외래 키 제약을 어길 때. 실패하면 아무것도 바뀌지 않는다.

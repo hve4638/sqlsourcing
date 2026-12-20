@@ -3,7 +3,7 @@
 import type { CompressLevel, Driver } from './types';
 import { atomic, INT, keepRowid } from './sql';
 import { tableInfo } from './schema';
-import { absorbExternal, floorOf, headOf } from './versions';
+import { absorbExternal, floorOf, headOf, redoOf, setRedo } from './versions';
 import { BLOB_NEW, BLOB_OLD, compose, type ComposeHost, type Op, type Segment, type SourceLog } from './compose';
 
 /** 이 등급 이상을 바꾼 버전은 앞 버전과 합치지 않는다. */
@@ -27,25 +27,25 @@ const PAGE = 1000;
 /**
  * @param budget 읽을 기록 줄 수의 한도. 없으면 모든 버전을 한 번에 본다.
  */
-export function compress(d: Driver, level: CompressLevel, olderThan: number | undefined, budget: number | undefined): number {
+export function compress(d: Driver, scope: string, level: CompressLevel, olderThan: number | undefined, budget: number | undefined): number {
     return keepRowid(d, () => atomic(d, () => {
-        absorbExternal(d);
-        const head = headOf(d);
+        absorbExternal(d, scope);
+        const head = headOf(d, scope);
         const cutoff = olderThan === undefined ? Number.MAX_SAFE_INTEGER : Date.now() - olderThan;
         // 마지막 마이그레이션보다 앞의 기록은 그때의 스키마로 적혀 있어서 건드리지 않는다.
-        let cursor: number | undefined = floorOf(d) + 1, removed = 0;
+        let cursor: number | undefined = floorOf(d, scope) + 1, removed = 0;
         // WHY: 한도가 있으면 한 번 훑어서 고른 버전이 모두 합칠 수 없는 것일 수 있다(`load` 가 거른다). 그때 0 을 돌려주면
         //      앱은 더 합칠 것이 없다고 본다. 하나라도 합치거나 끝까지 볼 때까지, 멈춘 자리에서 이어서 훑는다.
         //      멈춘 자리의 버전부터 다시 읽는다. 그 버전은 묶음의 나머지가 걸러져서 혼자 남았을 수 있고, 뒤의 버전과는 합칠 수 있다.
         while (removed === 0 && cursor !== undefined) {
-            const found = scan(d, level, head, cutoff, cursor, budget);
+            const found = scan(d, scope, level, head, cutoff, cursor, budget);
             cursor = found.next;
             for (const chain of found.chains) {
                 // 합칠 수 없는 버전은 건너뛰고, 그 앞과 뒤의 이어진 버전끼리 따로 합친다.
                 let run: Loaded[] = [];
                 const flush = (): void => {
                     if (run.length > 1) {
-                        merge(d, run);
+                        merge(d, scope, run);
                         removed += run.length - 1;
                     }
                     run = [];
@@ -70,7 +70,7 @@ export function compress(d: Driver, level: CompressLevel, olderThan: number | un
 //      걸리는 시간은 읽는 기록 줄 수에 비례하므로(줄당 20µs 쯤) 그 수로 끊는다. 버전 수로 끊으면, 이미 합친 버전에 계속
 //      이어 붙일 때 호출마다 그 버전의 기록을 전부 다시 읽어서 한 번의 시간이 줄지 않는다.
 //      버전을 훑는 일은 버전당 2µs 여서 쪽 단위로 읽다가 한도를 채우면 멈춘다.
-function scan(d: Driver, level: CompressLevel, head: number, cutoff: number, from: number, budget: number | undefined): { chains: VersionRow[][]; next: number | undefined } {
+function scan(d: Driver, scope: string, level: CompressLevel, head: number, cutoff: number, from: number, budget: number | undefined): { chains: VersionRow[][]; next: number | undefined } {
     const page = budget === undefined ? -1 : PAGE;
     const byId = new Map<number, VersionRow>();
     // 끝 버전 -> 그 버전으로 합쳐질 버전들(오래된 순서, 끝 버전 포함)
@@ -85,7 +85,7 @@ function scan(d: Driver, level: CompressLevel, head: number, cutoff: number, fro
             (SELECT count(*) FROM _h_versions c WHERE c.parent = v.id) AS children,
             EXISTS (SELECT 1 FROM _h_savepoints s WHERE s.version = v.id) AS saved,
             ${budget === undefined ? '0' : '(SELECT count(*) FROM _h_log WHERE version = v.id)'} AS logs
-            FROM _h_versions v WHERE v.id >= ? AND v.at <= ? ORDER BY v.id LIMIT ?`, [from, cutoff, page]) as unknown as VersionRow[])
+            FROM _h_versions v WHERE v.scope = ? AND v.id >= ? AND v.at <= ? ORDER BY v.id LIMIT ?`, [scope, from, cutoff, page]) as unknown as VersionRow[])
             // 드라이버가 정수를 bigint 로 줄 수 있다. 아래의 비교와 Map 조회는 number 를 전제로 한다.
             .map((v): VersionRow => ({ id: Number(v.id), parent: Number(v.parent), at: Number(v.at), merged: Number(v.merged),
                 grade: v.grade === null ? null : Number(v.grade), children: Number(v.children), saved: Number(v.saved), logs: Number(v.logs) }));
@@ -113,7 +113,7 @@ function scan(d: Driver, level: CompressLevel, head: number, cutoff: number, fro
 interface Loaded { v: VersionRow; logs: SourceLog[] }
 
 /** 이어진 버전들을 마지막 버전 하나로 합친다. */
-function merge(d: Driver, run: Loaded[]): void {
+function merge(d: Driver, scope: string, run: Loaded[]): void {
     const chain = run.map((r) => r.v), tip = chain[chain.length - 1]!.id;
     const segments: Segment[] = run.map((r) => ({ merged: r.v.merged === 1, logs: r.logs }));
     const host: ComposeHost = {
@@ -162,8 +162,7 @@ function merge(d: Driver, run: Loaded[]): void {
     const first = chain[0]!;
     // WHY: 다시 실행 표시가 없는 갈림길에서는 id 가 가장 큰 자식으로 간다. 합치면 자식의 id 가 끝 버전의 id 로 커져서,
     //      더 오래된 가지가 가장 큰 자식이 될 수 있다. 합치기 전에 고르던 자식을 표시로 적어 둔다.
-    d.run(`UPDATE _h_versions SET redo = (SELECT max(id) FROM _h_versions WHERE parent = ?) WHERE id = ?
-        AND NOT EXISTS (SELECT 1 FROM _h_versions c WHERE c.id = _h_versions.redo AND c.parent = _h_versions.id)`, [first.parent, first.parent]);
+    const redo = redoOf(d, scope, first.parent);
     for (const v of chain) {
         d.run('DELETE FROM _h_blobs WHERE log IN (SELECT id FROM _h_log WHERE version = ? AND id <= ?)', [v.id, last]);
         d.run('DELETE FROM _h_log WHERE version = ? AND id <= ?', [v.id, last]);
@@ -171,7 +170,7 @@ function merge(d: Driver, run: Loaded[]): void {
     }
     d.run('UPDATE _h_versions SET parent = ?, merged = 1 WHERE id = ?', [first.parent, tip]);
     // 다시 실행이 향하던 버전이 사라졌으면 그것을 흡수한 버전을 향하게 한다.
-    d.run('UPDATE _h_versions SET redo = ? WHERE id = ? AND redo = ?', [tip, first.parent, first.id]);
+    setRedo(d, scope, first.parent, redo === first.id ? tip : redo ?? null);
 }
 
 /** JS 를 거치면 바이트가 달라졌을 수 있는 글인지 어림한다. 맞는지는 `damaged` 가 확인한다. */

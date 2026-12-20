@@ -1,12 +1,14 @@
 // 라이브러리 테이블과 기록 트리거.
 
-import type { Driver, Grade, Grades } from './types';
+import type { Driver, Grade, Grades, ScopeRule } from './types';
 import { HistoryError } from './types';
-import { atomic, encodingOf, fold, ident, mainTrigger, text } from './sql';
+import { rowScope, scopeKey } from './scope';
+import { atomic, encodingOf, fold, ident, mainTrigger, table, text } from './sql';
 
 /** `_h_` 테이블 구조의 버전. 구조를 바꾸면 올린다. */
 // 형식 2: 압축이 버전의 등급을 남기려고 변경이 없는 기록 줄(`changes` 가 `{}`)을 쓴다. 테이블 구조는 형식 1 과 같다.
-const FORMAT = 2;
+// 형식 3: 기본 이력을 보존하고 이름별 현재 위치와 마이그레이션 경계를 둔다.
+const FORMAT = 3;
 
 const GRADE: Record<Grade, number> = { weak: 0, keep: 2 };
 const GRADE_NONE = 1;
@@ -30,11 +32,18 @@ export function install(d: Driver): void {
 function create(d: Driver): void {
     // 잠금을 잡기 전에 읽은 뒤로 다른 연결이 먼저 설치했을 수 있어서 다시 읽는다.
     const format = formatOf(d);
-    if (format !== undefined) {
-        // WHY: 형식 1 만 아는 판은 형식 2 의 기록 줄을 테이블에 적용하려다 실패한다. 번호를 올려 두면 그 판은 이 파일을 열지 않는다.
-        if (format < FORMAT) d.run(`UPDATE _h_meta SET value = ? WHERE key = 'format'`, [String(FORMAT)]);
-        return;
+    if (format === FORMAT) return;
+    if (format === undefined) {
+        createTables(d);
     }
+    if (!columns(d, '_h_versions').some(c => c.name === 'scope')) addScopes(d);
+    if (format !== undefined) d.run(`UPDATE _h_meta SET value = ? WHERE key = 'format'`, [String(FORMAT)]);
+}
+
+/** 초기 테이블 구조. 새 파일과 예전 파일에 같은 순서로 형식 변경을 적용한다. */
+function createTables(d: Driver): void {
+    // WHY: _h_log.id 가 AUTOINCREMENT 인 이유. 압축은 기록을 지우고 새로 넣는데, _h_blobs 가 기록을 id 로 가리킨다.
+    //      지운 id 를 다시 쓰면 새 기록이 예전 기록의 BLOB 을 자기 것으로 잘못 읽는다.
     d.exec(`
         CREATE TABLE _h_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
         INSERT INTO _h_meta VALUES ('format', '${FORMAT}'), ('head', '0'), ('schema', '0');
@@ -52,8 +61,25 @@ function create(d: Driver): void {
             PRIMARY KEY (log, col, side)) WITHOUT ROWID;
         CREATE TABLE _h_savepoints (id INTEGER PRIMARY KEY AUTOINCREMENT, version INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL);
     `);
-    // WHY: _h_log.id 가 AUTOINCREMENT 인 이유. 압축은 기록을 지우고 새로 넣는데, _h_blobs 가 기록을 id 로 가리킨다.
-    //      지운 id 를 다시 쓰면 새 기록이 예전 기록의 BLOB 을 자기 것으로 잘못 읽는다.
+}
+
+/** 이전 형식의 버전, 저장점, 아직 묶이지 않은 기록은 모두 기본 이력에 속한다. */
+function addScopes(d: Driver): void {
+    d.exec(`
+        ALTER TABLE _h_tables ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+        ALTER TABLE _h_tables ADD COLUMN scope_col TEXT;
+        ALTER TABLE _h_versions ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+        ALTER TABLE _h_savepoints ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+        ALTER TABLE _h_log ADD COLUMN pending_scope TEXT NOT NULL DEFAULT '';
+        ALTER TABLE _h_state ADD COLUMN replaying TEXT;
+        CREATE INDEX _h_versions_scope ON _h_versions(scope, id);
+        CREATE INDEX _h_pending ON _h_log(pending_scope) WHERE version IS NULL;
+        CREATE TABLE _h_scopes (scope TEXT PRIMARY KEY, head INTEGER NOT NULL, floor INTEGER NOT NULL DEFAULT 0,
+            root_redo INTEGER) WITHOUT ROWID;
+        INSERT INTO _h_scopes(scope, head, floor) SELECT '',
+            (SELECT value FROM _h_meta WHERE key = 'head'), coalesce((SELECT value FROM _h_meta WHERE key = 'floor'), 0);
+        DELETE FROM _h_meta WHERE key IN ('head', 'floor');
+    `);
 }
 
 export interface TableInfo {
@@ -90,12 +116,22 @@ function inspect(d: Driver, tbl: string): TableInfo & { name: string } {
     return { name: master.name, pk, cols };
 }
 
-export function track(d: Driver, tbl: string, grades: Grades): void {
+function scopeColumn(tbl: string, cols: string[], col: string): string {
+    const actual = typeof col === 'string' && cols.find(c => fold(c) === fold(col));
+    if (typeof actual !== 'string') throw new HistoryError(`테이블 ${tbl} 에 네임스페이스 열 ${col} 이 없다.`);
+    return actual;
+}
+
+export function track(d: Driver, tbl: string, grades: Grades, rule?: ScopeRule): void {
     const { name, cols } = inspect(d, tbl);
     for (const grade of Object.values(grades)) {
         if (!Object.hasOwn(GRADE, grade)) throw new HistoryError(`등급 ${String(grade)} 은 없다. weak 또는 keep 이다.`);
     }
-    d.run(`INSERT INTO _h_tables VALUES (?, '[]', '[]', ?) ON CONFLICT (tbl) DO UPDATE SET grades = excluded.grades`, [name, JSON.stringify(spelled(name, cols, grades))]);
+    const scope = rule && 'name' in rule ? scopeKey(d, rule.name!) : '';
+    const col = rule && 'column' in rule ? scopeColumn(name, cols, rule.column!) : null;
+    d.run(`INSERT INTO _h_tables (tbl, pk, cols, grades, scope, scope_col) VALUES (?, '[]', '[]', ?, ?, ?)
+        ON CONFLICT (tbl) DO UPDATE SET grades = excluded.grades, scope = excluded.scope, scope_col = excluded.scope_col`,
+        [name, JSON.stringify(spelled(name, cols, grades)), scope, col]);
 }
 
 /** 파일(main)의 테이블 `tbl` 의 열. 생성 열 같은 숨은 열도 들어 있다(`hidden` 이 0 이 아니다). */
@@ -144,7 +180,7 @@ export function syncTriggers(d: Driver): void {
     dropTriggers(d);
     d.run(`DELETE FROM _h_tables WHERE tbl NOT IN (SELECT name FROM main.sqlite_master WHERE type = 'table')`);
     d.run(`DELETE FROM _h_replay_triggers WHERE name NOT IN (SELECT name FROM main.sqlite_master WHERE type = 'trigger')`);
-    const tables = d.all('SELECT tbl, grades FROM _h_tables') as { tbl: string; grades: string }[];
+    const tables = d.all('SELECT tbl, grades, scope, scope_col FROM _h_tables') as Registration[];
     // WHY: 이동과 압축은 기록의 JSON 을 `json_each` 로 읽는다. SQLite 는 `FROM json_each(...)` 에서 같은 이름의 테이블을 먼저
     //      찾아서, 그런 테이블이 있으면 "is not a function" 으로 실패한다. 쓰기는 되는데 되돌릴 수 없는 상태가 되므로 여기서 막는다.
     if (tables.length > 0 && d.get(`SELECT 1 AS x FROM main.sqlite_master WHERE name = 'json_each' COLLATE NOCASE AND type IN ('table', 'view')`)) {
@@ -155,7 +191,13 @@ export function syncTriggers(d: Driver): void {
         // 마이그레이션이 열 이름의 표기를 바꿨을 수 있다. 등급을 준 열이 없어졌으면 여기서 던진다.
         const grades = spelled(t.tbl, info.cols, JSON.parse(t.grades) as Grades);
         d.run('UPDATE _h_tables SET pk = ?, cols = ?, grades = ? WHERE tbl = ?', [JSON.stringify(info.pk), JSON.stringify(info.cols), JSON.stringify(grades), t.tbl]);
-        for (const [, sql] of triggers(t.tbl, info, grades, utf16(d))) d.exec(mainTrigger(sql));
+        if (t.scope_col !== null) {
+            const col = scopeColumn(t.tbl, info.cols, t.scope_col);
+            if (d.get(`SELECT 1 AS x FROM ${table(t.tbl)} WHERE typeof(${ident(col)}) NOT IN ('text','integer') LIMIT 1`)) {
+                throw new HistoryError(`${t.tbl}.${col} 에 글이나 정수가 아닌 네임스페이스가 있다.`);
+            }
+        }
+        for (const [, sql] of triggers(t, info, grades, utf16(d))) d.exec(mainTrigger(sql));
     }
 }
 
@@ -178,11 +220,11 @@ export function refreshTriggers(d: Driver): void {
 /** 기록 트리거가 이 판의 정의와 다르면, 있어야 할 트리거(이름 -> 만드는 문장)를 돌려준다. 같으면 undefined 다. */
 function staleTriggers(d: Driver): Map<string, string> | undefined {
     const want = new Map<string, string>();
-    const tables = d.all(`SELECT tbl, pk, cols, grades FROM _h_tables WHERE tbl IN (SELECT name FROM main.sqlite_master WHERE type = 'table')`) as
-        { tbl: string; pk: string; cols: string; grades: string }[];
+    const tables = d.all(`SELECT tbl, pk, cols, grades, scope, scope_col FROM _h_tables WHERE tbl IN (SELECT name FROM main.sqlite_master WHERE type = 'table')`) as
+        (Registration & { pk: string; cols: string })[];
     const wide = utf16(d);
     for (const t of tables) {
-        for (const [name, sql] of triggers(t.tbl, { pk: JSON.parse(t.pk), cols: JSON.parse(t.cols) }, JSON.parse(t.grades), wide)) want.set(name, sql);
+        for (const [name, sql] of triggers(t, { pk: JSON.parse(t.pk), cols: JSON.parse(t.cols) }, JSON.parse(t.grades), wide)) want.set(name, sql);
     }
     const have = d.all(`SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, 3) = '_h_'`) as { name: string; sql: string }[];
     return have.length === want.size && have.every((t) => want.get(t.name) === t.sql) ? undefined : want;
@@ -194,11 +236,13 @@ function utf16(d: Driver): 'le' | 'be' | undefined {
     return encoding === 'utf-8' ? undefined : encoding === 'utf-16be' ? 'be' : 'le';
 }
 
+type Registration = { tbl: string; grades: string; scope: string; scope_col: string | null }
+
 /**
  * 테이블 하나의 기록 트리거 세 개. [이름, 만드는 문장] 의 목록이다.
  * @param wide DB 가 글을 UTF-16 으로 저장하면 그 바이트 순서
  */
-function triggers(tbl: string, { pk, cols }: TableInfo, grades: Grades, wide: 'le' | 'be' | undefined): [string, string][] {
+function triggers({ tbl, scope, scope_col }: Registration, { pk, cols }: TableInfo, grades: Grades, wide: 'le' | 'be' | undefined): [string, string][] {
     // WHY: grades[c] 로 바로 읽으면 열 이름이 constructor 나 toString 일 때 Object.prototype 의 속성이 읽힌다.
     //      예전 판이 저장한 등급은 열 이름의 대소문자가 스키마와 다를 수 있어서 `fold` 로 맞춰서 찾는다.
     const byName = new Map(Object.entries(grades).map(([c, g]) => [fold(c), GRADE[g]]));
@@ -268,30 +312,44 @@ function triggers(tbl: string, { pk, cols }: TableInfo, grades: Grades, wide: 'l
     const insertBlobs = (rows: [string, number, string][]) => groups(rows, 200).map((g) => `INSERT INTO _h_blobs SELECT last_insert_rowid(), c, s, v FROM (${
         g.map(([c, side, value], i) => `SELECT ${text(c)}${i === 0 ? ' AS c' : ''}, ${side}${i === 0 ? ' AS s' : ''}, ${value}${i === 0 ? ' AS v' : ''}`).join(' UNION ALL ')
     }) WHERE ${keptApart('v')};`).join('\n            ');
-    const insertLogPrefix = `INSERT INTO _h_log (version, tbl, op, pk, grade, changes) VALUES ((SELECT version FROM _h_state), ${text(tbl)}`;
-    const recording = '(SELECT recording FROM _h_state)';
-    const createTrigger = (op: string, event: string, when: string, body: string): [string, string] => {
+    const key = (row: string) => scope_col === null ? text(scope) : rowScope(`${row}.${ident(scope_col)}`);
+    const insertLogPrefix = (row: string) => `INSERT INTO _h_log (version, pending_scope, tbl, op, pk, grade, changes)
+            VALUES ((SELECT version FROM _h_state), ${key(row)}, ${text(tbl)}`;
+    const createTrigger = (op: string, event: string, body: string): [string, string] => {
         const name = `_h_${tbl}_${op}`;
-        return [name, `CREATE TRIGGER ${ident(name)} AFTER ${event} ON ${ident(tbl)} WHEN ${when} BEGIN ${body} END`];
+        const update = op === 'u';
+        const changed = update ? ` AND (${anyOf(cols.map(differs))})` : '';
+        const immutable = update && scope_col !== null
+            ? `SELECT RAISE(ABORT, '_h_: 네임스페이스 열을 바꿀 수 없다.') WHERE ${differs(scope_col)};` : '';
+        // WHY: 이동 중 UNIQUE ON CONFLICT REPLACE 가 다른 소속의 행을 지울 수 있다.
+        //      기록을 끈 동안에도 그 행의 DELETE 트리거는 이동 전체를 거부해야 한다.
+        const owner = key(op === 'd' ? 'old' : 'new');
+        const same = update && scope_col !== null ? `${owner} = replaying AND ${key('old')} = replaying` : `${owner} = replaying`;
+        return [name, `CREATE TRIGGER ${ident(name)} AFTER ${event} ON ${ident(tbl)}
+            WHEN (SELECT CASE WHEN recording THEN 1 WHEN ${same} THEN 0
+                ELSE RAISE(ABORT, '_h_: 이동 중 다른 네임스페이스의 행이 바뀌었다.') END FROM _h_state)${changed} BEGIN
+            ${immutable}
+            ${body}
+        END`];
     };
     return [
-        createTrigger('i', 'INSERT', recording, `
+        createTrigger('i', 'INSERT', `
             ${badKey('new')}
-            ${insertLogPrefix}, 'i', ${encodedKey('new')}, ${rowGrade},
+            ${insertLogPrefix('new')}, 'i', ${encodedKey('new')}, ${rowGrade},
                 ${jsonObject(cols.map((c) => `${text(c)}, json_array(NULL, ${encodedCell('new', c, 1)})`))});
             ${insertBlobs(cols.map((c) => [c, 1, `new.${ident(c)}`]))}`),
-        createTrigger('u', 'UPDATE', `${recording} AND (${anyOf(cols.map(differs))})`, `
+        createTrigger('u', 'UPDATE', `
             ${badKey('old', 'new')}
-            ${insertLogPrefix}, 'u', ${encodedKey('old')},
+            ${insertLogPrefix('new')}, 'u', ${encodedKey('old')},
                 ${highestOf(cols.map((c) => `CASE WHEN ${differs(c)} THEN ${grade(c)} ELSE 0 END`))},
                 ${jsonObject(cols.map((c) => `${text(c)}, CASE WHEN ${differs(c)} THEN json_array(${encodedCell('old', c, 0)}, ${encodedCell('new', c, 1)}) END`))});
             ${insertBlobs(cols.flatMap((c): [string, number, string][] => [
                 [c, 0, `CASE WHEN ${differs(c)} THEN old.${ident(c)} END`],
                 [c, 1, `CASE WHEN ${differs(c)} THEN new.${ident(c)} END`],
             ]))}`),
-        createTrigger('d', 'DELETE', recording, `
+        createTrigger('d', 'DELETE', `
             ${badKey('old')}
-            ${insertLogPrefix}, 'd', ${encodedKey('old')}, ${rowGrade},
+            ${insertLogPrefix('old')}, 'd', ${encodedKey('old')}, ${rowGrade},
                 ${jsonObject(cols.map((c) => `${text(c)}, json_array(${encodedCell('old', c, 0)}, NULL)`))});
             ${insertBlobs(cols.map((c) => [c, 0, `old.${ident(c)}`]))}`),
     ];

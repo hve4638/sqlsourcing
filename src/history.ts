@@ -1,7 +1,8 @@
-import type { Change, CompressLevel, CompressOptions, Driver, History, RevertOptions, Row, RunResult, SavePoint, Version, VersionsOptions, WriteOptions } from './types';
+import type { Change, CompressLevel, CompressOptions, Driver, History, Namespace, RevertOptions, Row, RunResult, SavePoint, Version, VersionsOptions, WriteOptions } from './types';
 import { HistoryError } from './types';
 import { APP_TEXT, appRead, appReads, appText, atomic, encodingOf, INT, keepRowid, readText, snapshot, stored, sync, type Reads } from './sql';
-import { absorbExternal, headOf, nextVersion, parentOf, seal, unversioned } from './versions';
+import { scopeKey } from './scope';
+import { absorbExternal, checkScope, headOf, nextVersion, parentOf, pendingBoundary, seal, unversioned } from './versions';
 import { goto, redo, revert, undo, view } from './move';
 import { compress } from './compress';
 import { changesOf, checkBase } from './changes';
@@ -12,21 +13,29 @@ function whole(n: number, what: string, min = 0): number {
     return n;
 }
 
+// 한 연결에서 열린 트랜잭션은 그 연결의 모든 핸들에 적용된다.
+interface Session {
+    writing?: { key: string; label: string | null };
+    viewing?: boolean;
+}
+
 export class HistoryDb implements History {
-    /** `transaction` 안에 있는지. */
-    private writing = false;
-    /** `view` 안에 있는지. */
-    private viewing = false;
     /** 마지막 `run` 이나 가장 바깥 `transaction` 이 만든 버전. */
     private made: number | null = null;
-    /** 지금 `transaction` 이 기록을 남기면 끝날 때 만들 버전의 설명. */
-    private label: string | null = null;
-
     /** 앱의 조회 문장을 실행할 곳. */
     private readonly reads: Reads;
 
-    constructor(private readonly d: Driver) {
+    constructor(private readonly d: Driver, private readonly key = '', private readonly session: Session = {}) {
         this.reads = appReads(d);
+    }
+
+    scope(name: Namespace): History {
+        const key = scopeKey(this.d, name);
+        return key === this.key ? this : new HistoryDb(this.d, key, this.session);
+    }
+
+    private get writing(): boolean {
+        return this.session.writing?.key === this.key;
     }
 
     get lastWrite(): number | null {
@@ -35,8 +44,8 @@ export class HistoryDb implements History {
 
     get head(): number {
         // 이 transaction 이 이미 기록을 남겼으면 커밋할 때 현재 위치가 될 버전을 돌려준다.
-        if (this.writing && unversioned(this.d)) return nextVersion(this.d);
-        return headOf(this.d);
+        if (this.writing && unversioned(this.d, this.key)) return nextVersion(this.d);
+        return headOf(this.d, this.key);
     }
 
     run(sql: string, params?: readonly unknown[], options?: WriteOptions): RunResult {
@@ -57,7 +66,8 @@ export class HistoryDb implements History {
     //      다른 연결의 `PRAGMA data_version` 이 바뀐다. `head` 와 내용을 함께 읽으려고 여는 `transaction` 이 그런 경우다.
     //      그리고 앱의 문장 사이에 라이브러리의 문장이 끼지 않아서, 앱의 SQL 이 읽는 `changes()` 가 직전의 앱 문장을 가리킨다.
     transaction<T>(fn: () => T, options?: WriteOptions): T {
-        if (this.writing) {
+        if (this.session.writing) {
+            if (!this.writing) throw new HistoryError('transaction 안에서 다른 네임스페이스로 쓸 수 없다.');
             // WHY: 안쪽 쓰기는 바깥 것에 포함될 뿐이어서 따로 되돌릴 수 없다. 안쪽의 base 를 조용히 무시하면 막았다고 믿은 쓰기가 그대로 남는다.
             if (options?.base !== undefined) throw new HistoryError('base 는 가장 바깥의 transaction 이나 run 에만 줄 수 있다.');
             // 안쪽 transaction 의 함수에도 같은 검사를 한다.
@@ -77,24 +87,25 @@ export class HistoryDb implements History {
 
     /** 가장 바깥의 쓰기. 결과와, 만든 버전(없으면 null)을 돌려준다. */
     private write<T>(fn: () => T, options: WriteOptions | undefined): [T, number | null] {
-        if (this.viewing) throw new HistoryError('view 안에서는 쓸 수 없다. view 가 끝나면 모두 되돌려진다.');
+        if (this.session.viewing) throw new HistoryError('view 안에서는 쓸 수 없다. view 가 끝나면 모두 되돌려진다.');
         // 앱이 넘긴 값은 트랜잭션을 열기 전에 읽는다. 읽다가 던져도 남는 상태가 없다.
         const label = options?.label ?? null, base = options?.base;
         if (base !== undefined) whole(base, 'base');
         const d = this.d;
         return atomic(d, () => {
-            if (unversioned(d)) keepRowid(d, () => absorbExternal(d));
-            this.label = label;
+            if (unversioned(d, this.key)) keepRowid(d, () => absorbExternal(d, this.key));
+            const boundary = pendingBoundary(d);
             let result: T;
             // writing 을 켠 뒤에는 무엇이 던져도 끈다. 켜진 채로 남으면 그 뒤의 이동과 압축이 모두 거부된다.
-            this.writing = true;
+            this.session.writing = { key: this.key, label };
             try { result = sync(fn(), 'transaction'); }
-            finally { this.writing = false; }
-            if (!unversioned(d)) return [result, null];
+            finally { this.session.writing = undefined; }
+            checkScope(d, this.key, boundary);
+            if (!unversioned(d, this.key)) return [result, null];
             // 던지면 atomic 이 이 transaction 의 쓰기를 모두 되돌린다.
-            if (base !== undefined) checkBase(d, base);
+            if (base !== undefined) checkBase(d, this.key, base);
             // 버전의 시각은 `fn` 이 끝난 지금 정해진다(`newVersion` 의 WHY).
-            return [result, keepRowid(d, () => seal(d, 'normal', label))];
+            return [result, keepRowid(d, () => seal(d, this.key, 'normal', label))];
         });
     }
 
@@ -110,11 +121,11 @@ export class HistoryDb implements History {
         let tip = options.pathTo === undefined ? undefined : whole(options.pathTo, 'pathTo');
         // 지금 transaction 이 이미 기록을 남겼으면, 커밋할 때 생길 버전을 넣는다. 행은 아직 만들지 않았다.
         let pending: Version | undefined;
-        if (this.writing && unversioned(d)) {
-            const label = this.label;
+        if (this.writing && unversioned(d, this.key)) {
+            const label = this.session.writing!.label;
             pending = {
                 id: nextVersion(d),
-                parent: headOf(d),
+                parent: headOf(d, this.key),
                 // 시각은 커밋할 때 정해진다. 여기서는 지금 시각을 넣는다.
                 at: Date.now(),
                 kind: 'normal',
@@ -125,11 +136,11 @@ export class HistoryDb implements History {
             else if (tip !== undefined) pending = undefined;
             if (pending && before !== undefined && pending.id >= before) pending = undefined;
         }
-        if (tip !== undefined && tip !== 0 && parentOf(d, tip) === undefined) throw new HistoryError(`버전 ${tip} 이 없다.`);
+        if (tip !== undefined && tip !== 0 && parentOf(d, this.key, tip) === undefined) throw new HistoryError(`버전 ${tip} 이 없다.`);
         const count = last === undefined ? -1 : last - (pending ? 1 : 0);
         if (last === 0) return [];
         const cols = `id, parent, at, kind, merged, ${appRead('label')} AS label`;
-        const cut = before === undefined ? '' : `WHERE id < ${INT}`;
+        const cut = before === undefined ? '' : `AND id < ${INT}`;
         const params = before === undefined ? [count] : [before, count];
         // id 가 큰 것부터 읽어서 `last` 개에서 멈추고, 뒤집어서 돌려준다.
         let rows: Row[];
@@ -137,14 +148,15 @@ export class HistoryDb implements History {
             rows = [];
         }
         else if (tip === undefined) {
-            rows = d.all(`SELECT ${cols} FROM _h_versions ${cut} ORDER BY id DESC LIMIT ?`, params);
+            rows = d.all(`SELECT ${cols} FROM _h_versions WHERE scope = ? ${cut}
+                ORDER BY id DESC LIMIT ?`, [this.key, ...params]);
         }
         else {
             // WHY: 길은 재귀 질의로 부모를 따라간다. 한 번에 한 행씩 id 가 큰 것부터 나오므로 LIMIT 에서 멈추면 그 앞은 읽지 않는다.
             rows = d.all(`WITH RECURSIVE line(id, parent, at, kind, merged, label) AS (
                     SELECT id, parent, at, kind, merged, label FROM _h_versions WHERE id = ${INT}
                     UNION ALL SELECT v.id, v.parent, v.at, v.kind, v.merged, v.label FROM _h_versions v JOIN line ON v.id = line.parent)
-                SELECT ${cols} FROM line ${cut} LIMIT ?`, [tip, ...params]);
+                SELECT ${cols} FROM line WHERE 1 ${cut} LIMIT ?`, [tip, ...params]);
         }
         const versions = (rows as unknown as (Omit<Version, 'merged' | 'label'> & { merged: number; label: string | null })[])
             .map((v): Version => ({
@@ -163,48 +175,49 @@ export class HistoryDb implements History {
     changes(version: number): Change[] {
         const d = this.d;
         whole(version, 'version');
-        return snapshot(d, () => changesOf(d, version, this.writing && unversioned(d) && version === nextVersion(d)));
+        return snapshot(d, () => changesOf(d, this.key, version, this.writing && unversioned(d, this.key) && version === nextVersion(d)));
     }
 
     view<T>(version: number, fn: () => T): T {
         this.idle('view');
         whole(version, 'version');
-        return view(this.d, version, () => {
+        return view(this.d, this.key, version, () => {
             // 이동이 끝난 뒤에 켠다. 켜진 동안에는 쓰기와 이동을 거부한다.
-            this.viewing = true;
+            this.session.viewing = true;
             try { return sync(fn(), 'view'); }
-            finally { this.viewing = false; }
+            finally { this.session.viewing = false; }
         });
     }
 
     undo(): boolean {
         this.idle('undo');
-        return undo(this.d);
+        return undo(this.d, this.key);
     }
 
     redo(): boolean {
         this.idle('redo');
-        return redo(this.d);
+        return redo(this.d, this.key);
     }
 
     goto(version: number): void {
         this.idle('goto');
-        goto(this.d, version);
+        goto(this.d, this.key, version);
     }
 
     revert(version: number, options?: RevertOptions): number {
         this.idle('revert');
         whole(version, 'version');
-        return revert(this.d, version, options?.label ?? null);
+        return revert(this.d, this.key, version, options?.label ?? null);
     }
 
     savePoint(name: string): SavePoint {
         this.idle('savePoint');
         const d = this.d;
         return keepRowid(d, () => atomic(d, () => {
-            absorbExternal(d);
-            const at = Date.now(), version = headOf(d);
-            const id = Number(d.run(`INSERT INTO _h_savepoints (version, name, at) VALUES (?, ${APP_TEXT}, ?)`, [version, appText(d, name), at]).lastInsertRowid);
+            absorbExternal(d, this.key);
+            const at = Date.now(), version = headOf(d, this.key);
+            if (version === 0) d.run('INSERT OR IGNORE INTO _h_scopes(scope, head) VALUES (?, 0)', [this.key]);
+            const id = Number(d.run(`INSERT INTO _h_savepoints (scope, version, name, at) VALUES (?, ?, ${APP_TEXT}, ?)`, [this.key, version, appText(d, name), at]).lastInsertRowid);
             // 저장된 이름을 돌려준다. savePoints() 가 돌려주는 이름과 같아야 한다.
             return { id, version, name: stored(name), at };
         }));
@@ -212,7 +225,7 @@ export class HistoryDb implements History {
 
     savePoints(): SavePoint[] {
         const encoding = encodingOf(this.d);
-        return (this.d.all(`SELECT id, version, ${appRead('name')} AS name, at FROM _h_savepoints ORDER BY id`) as unknown as SavePoint[])
+        return (this.d.all(`SELECT id, version, ${appRead('name')} AS name, at FROM _h_savepoints WHERE scope = ? ORDER BY id`, [this.key]) as unknown as SavePoint[])
             .map((s) => ({ id: Number(s.id), version: Number(s.version), name: readText(encoding, s.name)!, at: Number(s.at) }));
     }
 
@@ -221,23 +234,24 @@ export class HistoryDb implements History {
         const d = this.d;
         // 다른 쓰기와 같게, 연결을 직접 써서 생긴 변경을 먼저 버전으로 묶는다.
         keepRowid(d, () => atomic(d, () => {
-            absorbExternal(d);
-            d.run('DELETE FROM _h_savepoints WHERE id = ?', [id]);
+            absorbExternal(d, this.key);
+            d.run('DELETE FROM _h_savepoints WHERE id = ? AND scope = ?', [id, this.key]);
         }));
     }
 
     compress(level: CompressLevel, options?: CompressOptions): number {
         this.idle('compress');
         const budget = options?.maxChanges === undefined ? undefined : whole(options.maxChanges, 'maxChanges', 1);
-        return compress(this.d, level, options?.olderThan, budget);
+        return compress(this.d, this.key, level, options?.olderThan, budget);
     }
 
     close(): void {
+        this.idle('close');
         this.d.close();
     }
 
     private idle(what: string): void {
-        if (this.writing) throw new HistoryError(`transaction 안에서는 ${what} 을 쓸 수 없다.`);
-        if (this.viewing) throw new HistoryError(`view 안에서는 ${what} 을 쓸 수 없다.`);
+        if (this.session.writing) throw new HistoryError(`transaction 안에서는 ${what} 을 쓸 수 없다.`);
+        if (this.session.viewing) throw new HistoryError(`view 안에서는 ${what} 을 쓸 수 없다.`);
     }
 }
